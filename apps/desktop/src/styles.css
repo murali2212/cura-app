@@ -52,7 +52,7 @@ a:hover { color: var(--text); }
 /* desktop window: the top bar is the title bar. Drag it to move; buttons stay clickable.
    Keep clear of the Windows minimise / maximise / close buttons on the right. */
 .drag-strip { position: fixed; left: 0; right: 0; top: 0; height: 32px; z-index: 7; -webkit-app-region: drag; }
-.nav { -webkit-app-region: drag; padding-right: calc(56px + 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)); }
+.nav { -webkit-app-region: drag; padding-top: env(titlebar-area-height, 0px); } /* items sit just below the window buttons, account stays at the right edge */
 .nav button, .nav nav, .pop, .pop-anchor { -webkit-app-region: no-drag; }
 .backdrop, .toast { -webkit-app-region: no-drag; }
 

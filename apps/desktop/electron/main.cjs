@@ -26,7 +26,7 @@ function createWindow() {
     // No grey Windows title bar: Cura's own dark top bar goes to the top edge and
     // the minimise / maximise / close buttons sit on it.
     titleBarStyle: 'hidden',
-    titleBarOverlay: process.platform === 'darwin' ? true : { color: '#00000000', symbolColor: '#F5F5F5', height: 40 },
+    titleBarOverlay: process.platform === 'darwin' ? true : { color: '#00000000', symbolColor: '#F5F5F5', height: 32 },
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
