@@ -32,8 +32,11 @@ a:hover { color: var(--text); }
 .app { position: relative; min-height: 100%; padding-bottom: 80px; }
 
 /* top bar */
-.nav { position: fixed; left: 0; right: 0; top: 0; z-index: 8; height: 72px; display: flex; align-items: center; gap: 30px; padding: 0 56px; background: var(--bg); border-bottom: 1px solid var(--line); transition: background .3s, border-color .3s; }
-.nav.over { background: linear-gradient(180deg, rgba(0,0,0,.82), rgba(0,0,0,0)) border-box no-repeat; border-bottom-color: transparent; }
+.nav { position: fixed; left: 0; right: 0; top: 0; z-index: 8; height: 72px; display: flex; align-items: center; gap: 30px; padding: 0 56px; background: transparent; --nav-solid: 1; }
+/* Two stacked layers cross-fade, because browsers can't animate a gradient into a solid colour. */
+.nav::before, .nav::after { content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none; transition: opacity .35s ease; }
+.nav::before { background: var(--bg); border-bottom: 1px solid var(--line); opacity: var(--nav-solid); }
+.nav::after { background: linear-gradient(180deg, rgba(0,0,0,.82), rgba(0,0,0,0)); opacity: calc(1 - var(--nav-solid)); }
 .logo { display: inline-flex; align-items: center; gap: 7px; padding: 0; border: 0; background: transparent; font-size: 25px; font-weight: 900; letter-spacing: -0.04em; }
 .logo i { width: 10px; height: 10px; border-radius: 50%; background: var(--red); }
 .nav nav { display: flex; gap: 26px; }

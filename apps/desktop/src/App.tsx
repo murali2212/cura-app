@@ -34,11 +34,16 @@ export default function App() {
   const [panel, setPanel] = useState<null | 'bell' | 'account'>(null);
   const [toastMsg, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
   const [, tick] = useState(0);
-  const [scrolled, setScrolled] = useState(false);
+  const [navP, setNavP] = useState(0); // 0 at the top of the page, 1 after 120px of scroll
   useEffect(() => {
-    const f = () => setScrolled(window.scrollY > 40);
+    let raf = 0;
+    const f = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => { raf = 0; setNavP(Math.min(1, Math.max(0, window.scrollY / 120))); });
+    };
+    f();
     window.addEventListener('scroll', f, { passive: true });
-    return () => window.removeEventListener('scroll', f);
+    return () => { window.removeEventListener('scroll', f); if (raf) cancelAnimationFrame(raf); };
   }, []);
   const lastStopRef = useRef<string | null>(null);
   const toastTimer = useRef<number>();
@@ -168,7 +173,7 @@ export default function App() {
   return (
     <CuraCtx.Provider value={ctx}>
       <div className="app">
-        <header className={`nav${heroPage && !scrolled ? ' over' : ''}`}>
+        <header className="nav" style={{ ['--nav-solid' as string]: heroPage ? navP : 1 }}>
           <button aria-label="Cura home" className="logo" onClick={() => ctx.go('home')}>cura<i /></button>
           <nav aria-label="Main">
             {NAV.map(([label, p]) => <button key={p} className="nav-link" aria-current={curNav === p ? 'page' : undefined} onClick={() => ctx.go(p)}>{label}</button>)}
