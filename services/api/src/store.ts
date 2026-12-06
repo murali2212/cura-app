@@ -17,7 +17,7 @@ export const token = () => randomBytes(24).toString('hex');
 export const now = () => new Date().toISOString();
 
 export function emptyDb(): Db {
-  return { users: [], tokens: {}, consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [] };
+  return { users: [], tokens: {}, consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [], notices: [], orders: [], processedPayments: [], otps: [], breaches: [] };
 }
 
 /** A tiny JSON-file store. Good enough for a local mock; swap for Postgres later. */

@@ -9,6 +9,9 @@ export interface User {
   // person declared they are 18 or older at sign-up, and when.
   adultDeclaredAt: string;
   createdAt: string;
+  lastActiveAt: string;
+  inactivityWarnedAt?: string;
+  lang?: 'en' | 'hi';
   nominee?: { name: string; email: string; relation: string; at: string };
 }
 
@@ -42,6 +45,10 @@ export interface Project {
   description: string;
   cover: number | null;
   showTitleOnCover: boolean;
+  /** Sample preview media key (public/previews/<key>.mp4|jpg). Real machines will stream frames instead. */
+  preview?: string | null;
+  sample?: boolean;
+  people: { name: string; email: string; role: 'Owner' | 'Can edit' | 'Can view' }[];
   openedAt: string;
   sizeBytes: number;
   files: number;
@@ -61,6 +68,10 @@ export interface Session {
   startedAt: string;
   billedMinutes: number;
   cost: Paise;
+  /** Minutes the user's PC reported no keyboard or mouse input. */
+  idleMinutes: number;
+  /** Minutes since Cura on the PC last checked in. */
+  minutesSinceHeartbeat: number;
   state: 'starting' | 'running' | 'stopped';
   stopReason?: string;
   endedAt?: string;
@@ -91,13 +102,39 @@ export interface Txn {
 
 export interface Grievance {
   id: string;
+  ticket: string;
   userId: string | null;
   email: string;
   subject: string;
   body: string;
   at: string;
-  status: 'open' | 'closed';
+  dueAt: string;
+  status: 'open' | 'answered';
+  reply?: string;
+  repliedAt?: string;
 }
+
+export interface Notice {
+  id: string;
+  userId: string;
+  kind: 'breach' | 'inactivity' | 'session' | 'render' | 'credit' | 'grievance' | 'payment';
+  title: string;
+  body: string;
+  at: string;
+  read: boolean;
+}
+
+export interface Order {
+  id: string;
+  userId: string;
+  amount: Paise;
+  method: string;
+  status: 'created' | 'paid' | 'failed';
+  createdAt: string;
+  paymentId?: string;
+}
+
+export interface Otp { email: string; codeHash: string; expires: string; purpose: 'login' | 'email_change'; userId?: string; tries: number }
 
 export interface Settings {
   [key: string]: boolean | string | number;
@@ -114,5 +151,10 @@ export interface Db {
   renders: Render[];
   grievances: Grievance[];
   settings: Record<string, Settings>;
-  erasureLog: { userIdHash: string; at: string }[];
+  erasureLog: { userIdHash: string; at: string; reason: string }[];
+  notices: Notice[];
+  orders: Order[];
+  processedPayments: string[];
+  otps: Otp[];
+  breaches: { id: string; at: string; summary: string; affected: number; reportFile: string }[];
 }

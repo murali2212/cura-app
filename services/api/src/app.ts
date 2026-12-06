@@ -1,46 +1,103 @@
+import { createHash, randomInt } from 'node:crypto';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { Engine, LaunchError, MIN_LAUNCH_MINUTES } from './engine.ts';
-import { MIN_AGE, NOTICE_VERSION, PURPOSES, ageOn, hash, notice, pseudonym } from './privacy.ts';
+import { eraseUser } from './erase.ts';
+import { MIN_AGE, NOTICE_VERSION, PURPOSES, ageOn, notice, purposes, type Lang } from './privacy.ts';
+import type { EmailProvider } from './providers/email.ts';
 import type { GpuProvider } from './providers/gpu.ts';
+import { MockPayments, type PaymentEvent, type PaymentProvider } from './providers/payments.ts';
 import { cleanPath, type StorageProvider } from './providers/storage.ts';
+import { removeSample, seedSample } from './seed.ts';
 import { APPS, Store, id, now, token } from './store.ts';
 import type { ConsentPurpose, Project, User } from './types.ts';
 
 const DEFAULT_SETTINGS = {
   intro: true, sound: true, boot: true, minToTray: true, overlay: false,
-  idleStop: true, warnLowCredit: true, monthlyLimit: 300000,
+  idleStop: true, warnLowCredit: true,
   resolution: '2560 × 1440', fps: '60 fps', quality: 'Auto', region: 'Mumbai',
   driveLetter: 'D:', connectDrive: true, offlineCopies: false,
   nRender: true, nAutoStop: true, nLowCredit: true
 };
+const TOPUPS = [20000, 50000, 100000, 200000];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const codeHash = (c: string) => createHash('sha256').update(c).digest('hex');
 
 type Authed = Request & { user: User };
 const wrap = (fn: (req: Authed, res: Response) => Promise<unknown> | unknown) =>
   (req: Request, res: Response, next: NextFunction) => Promise.resolve(fn(req as Authed, res)).catch(next);
 
-const latestConsent = (store: Store, userId: string, purpose: ConsentPurpose) =>
-  store.db.consents.find((c) => c.userId === userId && c.purpose === purpose);
+export interface AppOptions {
+  store: Store;
+  gpu: GpuProvider;
+  storage: StorageProvider;
+  email: EmailProvider;
+  payments?: PaymentProvider;
+  /** Show one-time codes in the API reply. Only while email is the local outbox. */
+  devCodes?: boolean;
+}
 
-export function createApp(opts: { store: Store; gpu: GpuProvider; storage: StorageProvider; simulatedPayments?: boolean }) {
-  const { store, gpu, storage } = opts;
+export function createApp(opts: AppOptions) {
+  const { store, gpu, storage, email } = opts;
+  const payments = opts.payments ?? new MockPayments();
   const engine = new Engine(store, gpu);
   const db = store.db;
   const app = express();
   app.use(cors({ origin: [/^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/, 'null'] }));
+  app.post('/payments/webhook', express.text({ type: '*/*' }), wrap(async (req, res) => {
+    if (!payments.verify(String(req.body || ''), String(req.header('x-razorpay-signature') || ''))) return res.status(400).json({ error: 'Bad signature' });
+    applyPayment(JSON.parse(String(req.body)) as PaymentEvent);
+    res.json({ ok: true });
+  }));
   app.use(express.json({ limit: '1mb' }));
 
+  const latestConsent = (userId: string, purpose: ConsentPurpose) => db.consents.find((c) => c.userId === userId && c.purpose === purpose);
+  const issue = (userId: string) => { const t = token(); db.tokens[t] = userId; return t; };
+
+  function sendCode(emailAddr: string, purpose: 'login' | 'email_change', userId?: string) {
+    const code = String(randomInt(100000, 1000000));
+    db.otps = db.otps.filter((o) => !(o.email === emailAddr && o.purpose === purpose));
+    db.otps.push({ email: emailAddr, codeHash: codeHash(code), expires: new Date(Date.now() + 10 * 60000).toISOString(), purpose, userId, tries: 0 });
+    email.send(emailAddr, `Your Cura code: ${code}`, `Enter ${code} in Cura. It expires in 10 minutes. If you didn't ask for it, ignore this email.`);
+    store.save();
+    return opts.devCodes ? { devCode: code } : {};
+  }
+  function checkCode(emailAddr: string, purpose: 'login' | 'email_change', code: string) {
+    const o = db.otps.find((x) => x.email === emailAddr && x.purpose === purpose);
+    if (!o || new Date(o.expires) < new Date() || o.tries >= 5) return null;
+    o.tries++;
+    if (o.codeHash !== codeHash(String(code || '').trim())) { store.save(); return null; }
+    db.otps = db.otps.filter((x) => x !== o);
+    return o;
+  }
+
+  /** Credit a verified payment exactly once, for exactly the ordered amount. */
+  function applyPayment(e: PaymentEvent) {
+    const o = db.orders.find((x) => x.id === e.orderId);
+    if (!o || db.processedPayments.includes(e.paymentId)) return;
+    if (e.status === 'captured' && e.amount === o.amount && o.status === 'created') {
+      o.status = 'paid'; o.paymentId = e.paymentId;
+      engine.addTxn(o.userId, `Credits added · ${o.method}`, o.amount, payments.simulated);
+      engine.notify(o.userId, 'payment', 'Credits added', `₹${(o.amount / 100).toLocaleString('en-IN')} added to your wallet${payments.simulated ? ' (simulated payment)' : ''}.`);
+    } else if (e.status === 'failed' && o.status === 'created') {
+      o.status = 'failed';
+      engine.notify(o.userId, 'payment', 'Payment failed', 'No money was taken and no credits were added. You can try again.');
+    }
+    db.processedPayments.push(e.paymentId);
+    store.save();
+  }
+
   // ---- public ---------------------------------------------------------
-  app.get('/health', (_q, res) => res.json({ ok: true, gpu: gpu.name, storage: storage.name }));
-  app.get('/privacy/notice', (_q, res) => res.json(notice()));
+  app.get('/health', (_q, res) => res.json({ ok: true, gpu: gpu.name, storage: storage.name, payments: payments.name }));
+  app.get('/privacy/notice', (req, res) => res.json(notice(req.query.lang === 'hi' ? 'hi' : 'en')));
   app.get('/apps', (_q, res) => res.json(APPS));
 
-  app.post('/auth/signup', wrap((req, res) => {
-    const { name, email, dob, consents } = req.body || {};
+  app.post('/auth/signup', wrap(async (req, res) => {
+    const { name, email: em, dob, consents, sample, lang } = req.body || {};
     const cleanName = String(name || '').trim().slice(0, 80);
-    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanEmail = String(em || '').trim().toLowerCase();
     if (!cleanName) return res.status(400).json({ error: 'Please enter your name.' });
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return res.status(400).json({ error: 'Please enter a valid email.' });
+    if (!EMAIL_RE.test(cleanEmail)) return res.status(400).json({ error: 'Please enter a valid email.' });
     const age = ageOn(String(dob || ''));
     if (age === null) return res.status(400).json({ error: 'Please enter your date of birth.' });
     // DPDP s.9: no verifiable parental consent flow, so under-18s cannot sign up.
@@ -48,37 +105,45 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     const given = (consents || {}) as Record<string, boolean>;
     if (given.service !== true) return res.status(400).json({ error: 'You need to agree to the privacy notice to create an account.', code: 'consent_required' });
     if (db.users.some((u) => u.email === cleanEmail)) return res.status(409).json({ error: 'An account with this email already exists. Sign in instead.' });
-    const user: User = { id: id(), name: cleanName, email: cleanEmail, adultDeclaredAt: now(), createdAt: now() };
+    const user: User = { id: id(), name: cleanName, email: cleanEmail, adultDeclaredAt: now(), createdAt: now(), lastActiveAt: now(), lang: lang === 'hi' ? 'hi' : 'en' };
     db.users.push(user);
     db.wallets[user.id] = 0;
     db.settings[user.id] = { ...DEFAULT_SETTINGS };
     for (const p of PURPOSES) db.consents.unshift({ id: id(), userId: user.id, purpose: p.id, granted: given[p.id] === true, noticeVersion: NOTICE_VERSION, at: now(), via: 'signup' });
-    const t = token();
-    db.tokens[t] = user.id;
+    if (sample !== false) await seedSample(db, user.id, cleanName, cleanEmail, storage);
+    const t = issue(user.id);
     store.save();
     res.status(201).json({ token: t, user });
   }));
 
-  // Local mock sign-in by email. Replace with real auth (OTP / Supabase) before launch.
+  // Sign-in by a one-time code sent to the email. Real email: Amazon SES.
   app.post('/auth/login', wrap((req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const user = db.users.find((u) => u.email === email);
-    if (!user) return res.status(404).json({ error: 'No account with this email.' });
-    const t = token();
-    db.tokens[t] = user.id;
+    const e = String(req.body?.email || '').trim().toLowerCase();
+    const user = db.users.find((u) => u.email === e);
+    if (!user) return res.status(404).json({ error: 'No account with this email. Create one instead.' });
+    res.json({ sent: true, ...sendCode(e, 'login', user.id) });
+  }));
+  app.post('/auth/verify', wrap((req, res) => {
+    const e = String(req.body?.email || '').trim().toLowerCase();
+    const o = checkCode(e, 'login', req.body?.code);
+    const user = o && db.users.find((u) => u.email === e);
+    if (!user) return res.status(400).json({ error: 'That code is wrong or has expired.' });
+    const t = issue(user.id);
     store.save();
     res.json({ token: t, user });
   }));
 
   app.post('/grievances', wrap((req, res) => {
-    const { email, subject, body } = req.body || {};
-    if (!email || !subject || !body) return res.status(400).json({ error: 'Email, subject and details are required.' });
-    const g = { id: id(), userId: null, email: String(email).slice(0, 200), subject: String(subject).slice(0, 200), body: String(body).slice(0, 5000), at: now(), status: 'open' as const };
+    const { email: em, subject, body } = req.body || {};
+    if (!em || !subject || !body) return res.status(400).json({ error: 'Email, subject and details are required.' });
     const auth = req.header('authorization')?.replace(/^Bearer /, '');
-    if (auth && db.tokens[auth]) (g as { userId: string | null }).userId = db.tokens[auth];
+    const uid = (auth && db.tokens[auth]) || null;
+    const days = 30;
+    const g = { id: id(), ticket: 'CUR-' + String(db.grievances.length + 1001), userId: uid, email: String(em).slice(0, 200), subject: String(subject).slice(0, 200), body: String(body).slice(0, 5000), at: now(), dueAt: new Date(Date.now() + days * 86400000).toISOString(), status: 'open' as const };
     db.grievances.push(g);
+    email.send(g.email, `Cura privacy complaint ${g.ticket} received`, `We received your complaint "${g.subject}". The Grievance Officer will reply by ${g.dueAt.slice(0, 10)}.`);
     store.save();
-    res.status(201).json({ id: g.id, message: 'Received. The Grievance Officer will reply within 30 days.' });
+    res.status(201).json({ id: g.id, ticket: g.ticket, dueAt: g.dueAt, message: `Received as ticket ${g.ticket}. The Grievance Officer will reply within 30 days.` });
   }));
 
   // ---- signed in --------------------------------------------------------
@@ -87,13 +152,13 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     const uid = db.tokens[t];
     const user = uid && db.users.find((u) => u.id === uid);
     if (!user) return res.status(401).json({ error: 'Please sign in.' });
+    if (Date.now() - new Date(user.lastActiveAt || 0).getTime() > 3600000) { user.lastActiveAt = now(); user.inactivityWarnedAt = undefined; store.save(); }
     (req as Authed).user = user;
     next();
   });
 
   app.post('/auth/logout', wrap((req, res) => {
-    const t = req.header('authorization')!.replace(/^Bearer /, '');
-    delete db.tokens[t];
+    delete db.tokens[req.header('authorization')!.replace(/^Bearer /, '')];
     store.save();
     res.json({ ok: true });
   }));
@@ -101,14 +166,24 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
   app.get('/me', wrap((req, res) => res.json({ user: req.user, balance: engine.balance(req.user.id), settings: db.settings[req.user.id] })));
 
   app.patch('/me', wrap((req, res) => {
-    const { name, email } = req.body || {};
+    const { name, lang } = req.body || {};
     if (name !== undefined) req.user.name = String(name).trim().slice(0, 80) || req.user.name;
-    if (email !== undefined) {
-      const e = String(email).trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return res.status(400).json({ error: 'Please enter a valid email.' });
-      if (db.users.some((u) => u.email === e && u.id !== req.user.id)) return res.status(409).json({ error: 'That email is used by another account.' });
-      req.user.email = e;
-    }
+    if (lang === 'en' || lang === 'hi') req.user.lang = lang;
+    store.save();
+    res.json({ user: req.user });
+  }));
+  // Changing email needs a code sent to the new address (DPDP s.12, and no account takeover).
+  app.post('/me/email', wrap((req, res) => {
+    const e = String(req.body?.email || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(e)) return res.status(400).json({ error: 'Please enter a valid email.' });
+    if (db.users.some((u) => u.email === e)) return res.status(409).json({ error: 'That email is already used.' });
+    res.json({ sent: true, ...sendCode(e, 'email_change', req.user.id) });
+  }));
+  app.post('/me/email/verify', wrap((req, res) => {
+    const e = String(req.body?.email || '').trim().toLowerCase();
+    const o = checkCode(e, 'email_change', req.body?.code);
+    if (!o || o.userId !== req.user.id) return res.status(400).json({ error: 'That code is wrong or has expired.' });
+    req.user.email = e;
     store.save();
     res.json({ user: req.user });
   }));
@@ -120,7 +195,6 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     res.json(s);
   }));
 
-  // Status poll: everything the shell needs every few seconds.
   app.get('/status', wrap((req, res) => {
     const s = engine.running(req.user.id);
     const bal = engine.balance(req.user.id);
@@ -130,9 +204,39 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
       minutesLeft: Math.floor(bal / (rate / 60)),
       lowCredit: bal < (rate * MIN_LAUNCH_MINUTES) / 60,
       session: s ? { ...s, app: APPS.find((a) => a.id === s.appId)?.name, project: db.projects.find((p) => p.id === s.projectId)?.name ?? null } : null,
-      lastStopped: db.sessions.find((x) => x.userId === req.user.id && x.state === 'stopped') ?? null,
-      rendering: db.renders.filter((r) => r.userId === req.user.id && (r.state === 'rendering' || r.state === 'queued')).length
+      lastStopped: (() => { const l = db.sessions.filter((x) => x.userId === req.user.id && x.state === 'stopped' && x.endedAt).sort((a, b) => b.endedAt!.localeCompare(a.endedAt!))[0]; return l ? { ...l, app: APPS.find((a) => a.id === l.appId)?.name } : null; })(),
+      rendering: db.renders.filter((r) => r.userId === req.user.id && (r.state === 'rendering' || r.state === 'queued')).map((r) => r.done).join(','),
+      unread: db.notices.filter((n) => n.userId === req.user.id && !n.read).length,
+      alerts: db.notices.filter((n) => n.userId === req.user.id && !n.read && (n.kind === 'breach' || n.kind === 'inactivity'))
     });
+  }));
+
+  // ---- notifications ------------------------------------------------------
+  app.get('/notifications', wrap((req, res) => res.json(db.notices.filter((n) => n.userId === req.user.id).slice(0, 50))));
+  app.post('/notifications/read', wrap((req, res) => {
+    for (const n of db.notices) if (n.userId === req.user.id && (!req.body?.id || n.id === req.body.id)) n.read = true;
+    store.save();
+    res.json({ ok: true });
+  }));
+
+  // ---- search ---------------------------------------------------------------
+  app.get('/search', wrap(async (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    if (!q) return res.json([]);
+    const uid = req.user.id;
+    const out: { kind: string; title: string; sub: string; projectId?: string; path?: string }[] = [];
+    const hit = (s: string) => s.toLowerCase().includes(q);
+    for (const p of db.projects.filter((x) => x.userId === uid)) {
+      const app = APPS.find((a) => a.id === p.appId)?.name ?? '';
+      if (hit(p.name) || hit(p.description) || hit(app)) out.push({ kind: 'Project', title: p.name, sub: app + ' · ' + p.description.slice(0, 80), projectId: p.id });
+      for (const v of p.versions) if (hit(v.note) || hit(v.id)) out.push({ kind: 'Version', title: `${v.id} · ${v.note}`, sub: p.name, projectId: p.id });
+    }
+    for (const r of db.renders.filter((x) => x.userId === uid)) if (hit(r.name)) out.push({ kind: 'Render', title: r.name, sub: (db.projects.find((p) => p.id === r.projectId)?.name ?? '') + ' · ' + r.state, projectId: r.projectId });
+    for (const f of await storage.walk(uid)) if (hit(f.name)) {
+      const proj = db.projects.find((p) => p.userId === uid && f.path.startsWith('Projects/' + p.name + '/'));
+      out.push({ kind: f.isFolder ? 'Folder' : 'File', title: f.name, sub: 'D:\\' + f.path.replace(/\//g, '\\'), path: f.path, projectId: proj?.id });
+    }
+    res.json(out.slice(0, 40));
   }));
 
   // ---- projects ---------------------------------------------------------
@@ -141,14 +245,14 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
 
   app.get('/projects', wrap((req, res) => res.json(mine(req))));
   app.post('/projects', wrap(async (req, res) => {
-    const name = String(req.body?.name || '').trim().slice(0, 60);
+    const name = String(req.body?.name || '').trim().replace(/[\\/:*?"<>|]/g, '').slice(0, 60);
     const appId = String(req.body?.appId || 'blender');
     if (!name) return res.status(400).json({ error: 'Give the project a name.' });
     if (!APPS.some((a) => a.id === appId && a.status === 'available')) return res.status(400).json({ error: 'Pick Blender or DaVinci Resolve.' });
     if (mine(req).some((p) => p.name.toLowerCase() === name.toLowerCase())) return res.status(409).json({ error: 'You already have a project with this name.' });
-    const p: Project = { id: id(), userId: req.user.id, name, appId, description: String(req.body?.description || '').slice(0, 400), cover: null, showTitleOnCover: true, openedAt: now(), sizeBytes: 0, files: 0, minutesUsed: 0, spent: 0, monthlyLimit: 300000, versions: [] };
+    const p: Project = { id: id(), userId: req.user.id, name, appId, description: String(req.body?.description || '').slice(0, 400), cover: null, showTitleOnCover: true, preview: null, openedAt: now(), sizeBytes: 0, files: 0, minutesUsed: 0, spent: 0, monthlyLimit: 300000, versions: [], people: [{ name: req.user.name + ' (you)', email: req.user.email, role: 'Owner' }] };
     db.projects.push(p);
-    await storage.mkdir(req.user.id, 'Projects/' + name.replace(/[\\/:*?"<>|]/g, '_'));
+    await storage.mkdir(req.user.id, 'Projects/' + name);
     store.save();
     res.status(201).json(p);
   }));
@@ -175,10 +279,17 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
   app.post('/projects/:id/versions', wrap((req, res) => {
     const p = proj(req);
     if (!p) return res.status(404).json({ error: 'Not found' });
-    const v = { id: 'v' + (p.versions.length + 1), note: String(req.body?.note || 'Saved version').slice(0, 120), at: now(), sizeBytes: p.sizeBytes };
+    const v = { id: 'v' + (Math.max(0, ...p.versions.map((x) => Number(x.id.slice(1)) || 0)) + 1), note: String(req.body?.note || 'Saved version').slice(0, 120), at: now(), sizeBytes: p.sizeBytes };
     p.versions.unshift(v);
     store.save();
     res.status(201).json(v);
+  }));
+  app.post('/sample/remove', wrap(async (req, res) => { const n = await removeSample(db, req.user.id, storage); store.save(); res.json({ removed: n }); }));
+  app.post('/sample/add', wrap(async (req, res) => {
+    if (db.projects.some((p) => p.userId === req.user.id && p.sample)) return res.status(409).json({ error: 'Sample projects are already there.' });
+    await seedSample(db, req.user.id, req.user.name, req.user.email, storage, false); // never adds credit
+    store.save();
+    res.json({ ok: true });
   }));
 
   // ---- sessions ---------------------------------------------------------
@@ -191,13 +302,20 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
       throw e;
     }
   }));
+  const sess = (req: Authed) => db.sessions.find((x) => x.id === req.params.id && x.userId === req.user.id);
   app.post('/sessions/:id/stop', wrap(async (req, res) => {
-    const s = db.sessions.find((x) => x.id === req.params.id && x.userId === req.user.id);
+    const s = sess(req);
     if (!s) return res.status(404).json({ error: 'Not found' });
     await engine.stop(s);
     res.json(s);
   }));
-  app.get('/sessions', wrap((req, res) => res.json(db.sessions.filter((s) => s.userId === req.user.id).slice(0, 50))));
+  app.post('/sessions/:id/heartbeat', wrap((req, res) => {
+    const s = sess(req);
+    if (!s || s.state === 'stopped') return res.status(404).json({ error: 'Not running' });
+    engine.heartbeat(s, req.body?.idleSeconds);
+    res.json({ ok: true });
+  }));
+  app.get('/sessions', wrap((req, res) => res.json(db.sessions.filter((s) => s.userId === req.user.id).slice(0, 100))));
 
   // ---- renders ----------------------------------------------------------
   app.get('/renders', wrap((req, res) => res.json(db.renders.filter((r) => r.userId === req.user.id).map((r) => ({ ...r, project: db.projects.find((p) => p.id === r.projectId)?.name ?? '—' })))));
@@ -235,9 +353,10 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
   app.put('/drive/file', express.raw({ type: '*/*', limit: '200mb' }), wrap(async (req, res) => {
     const path = cleanPath(String(req.query.path || ''));
     if (!path) return res.status(400).json({ error: 'File name needed.' });
-    await storage.put(req.user.id, path, Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0));
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    await storage.put(req.user.id, path, buf);
     const p = db.projects.find((x) => x.userId === req.user.id && path.startsWith('Projects/' + x.name + '/'));
-    if (p) { p.files += 1; p.sizeBytes += Buffer.isBuffer(req.body) ? req.body.length : 0; store.save(); }
+    if (p) { p.files += 1; p.sizeBytes += buf.length; store.save(); }
     res.status(201).json({ ok: true });
   }));
   app.get('/drive/file', wrap(async (req, res) => {
@@ -251,24 +370,42 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     res.json({ ok: true });
   }));
 
-  // ---- wallet -------------------------------------------------------------
+  // ---- wallet & payments ----------------------------------------------------
   app.get('/wallet', wrap((req, res) => res.json({ balance: engine.balance(req.user.id), txns: db.txns.filter((t) => t.userId === req.user.id).slice(0, 200) })));
-  app.post('/wallet/topup', wrap((req, res) => {
+  app.post('/payments/orders', wrap(async (req, res) => {
     const amount = Number(req.body?.amount) | 0;
-    if (![20000, 50000, 100000, 200000].includes(amount)) return res.status(400).json({ error: 'Pick ₹200, ₹500, ₹1,000 or ₹2,000.' });
-    if (!opts.simulatedPayments) return res.status(501).json({ error: 'Payments are not connected yet.' });
-    engine.addTxn(req.user.id, `Test credits added · ${String(req.body?.method || 'UPI')}`, amount, true);
+    if (!TOPUPS.includes(amount)) return res.status(400).json({ error: 'Pick ₹200, ₹500, ₹1,000 or ₹2,000.' });
+    const method = ['UPI', 'Card', 'Net banking'].includes(req.body?.method) ? req.body.method : 'UPI';
+    const { providerOrderId } = await payments.createOrder(amount, req.user.id);
+    const o = { id: providerOrderId, userId: req.user.id, amount, method, status: 'created' as const, createdAt: now() };
+    db.orders.push(o);
     store.save();
-    res.json({ balance: engine.balance(req.user.id), simulated: true });
+    res.status(201).json({ ...o, simulated: payments.simulated });
+  }));
+  app.get('/payments/orders/:id', wrap((req, res) => {
+    const o = db.orders.find((x) => x.id === req.params.id && x.userId === req.user.id);
+    return o ? res.json(o) : res.status(404).json({ error: 'Not found' });
+  }));
+  // Stand-in for the payment page while payments are mocked. Goes through the same signed-event path.
+  app.post('/payments/orders/:id/simulate', wrap((req, res) => {
+    if (!(payments instanceof MockPayments)) return res.status(404).json({ error: 'Not available' });
+    const o = db.orders.find((x) => x.id === req.params.id && x.userId === req.user.id);
+    if (!o) return res.status(404).json({ error: 'Not found' });
+    const ev = payments.event({ orderId: o.id, paymentId: 'pay_mock_' + id().slice(0, 10), amount: o.amount, status: req.body?.outcome === 'fail' ? 'failed' : 'captured' });
+    if (payments.verify(ev.raw, ev.signature)) applyPayment(JSON.parse(ev.raw));
+    res.json({ order: o, balance: engine.balance(req.user.id) });
   }));
 
   // ---- privacy & data rights (DPDP Act 2023) ------------------------------
-  app.get('/privacy/consents', wrap((req, res) => res.json({
-    noticeVersion: NOTICE_VERSION,
-    current: PURPOSES.map((p) => ({ ...p, granted: latestConsent(store, req.user.id, p.id)?.granted ?? false, at: latestConsent(store, req.user.id, p.id)?.at ?? null })),
-    history: db.consents.filter((c) => c.userId === req.user.id)
-  })));
-  app.post('/privacy/consents', wrap(async (req, res) => {
+  app.get('/privacy/consents', wrap((req, res) => {
+    const lang: Lang = req.query.lang === 'hi' ? 'hi' : 'en';
+    res.json({
+      noticeVersion: NOTICE_VERSION,
+      current: purposes(lang).map((p) => ({ ...p, granted: latestConsent(req.user.id, p.id)?.granted ?? false, at: latestConsent(req.user.id, p.id)?.at ?? null })),
+      history: db.consents.filter((c) => c.userId === req.user.id)
+    });
+  }));
+  app.post('/privacy/consents', wrap((req, res) => {
     const purpose = String(req.body?.purpose) as ConsentPurpose;
     const granted = req.body?.granted === true;
     if (!PURPOSES.some((p) => p.id === purpose)) return res.status(400).json({ error: 'Unknown purpose.' });
@@ -278,44 +415,31 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     res.json({ ok: true });
   }));
   app.post('/privacy/nominee', wrap((req, res) => {
-    const { name, email, relation } = req.body || {};
-    if (!name || !email) return res.status(400).json({ error: 'Name and email of the nominee are required.' });
-    req.user.nominee = { name: String(name).slice(0, 80), email: String(email).slice(0, 120), relation: String(relation || '').slice(0, 40), at: now() };
+    const { name, email: em, relation } = req.body || {};
+    if (!name || !EMAIL_RE.test(String(em || ''))) return res.status(400).json({ error: 'Name and a valid email of the nominee are required.' });
+    req.user.nominee = { name: String(name).slice(0, 80), email: String(em).slice(0, 120), relation: String(relation || '').slice(0, 40), at: now() };
     store.save();
     res.json(req.user.nominee);
   }));
+  app.get('/privacy/grievances', wrap((req, res) => res.json(db.grievances.filter((g) => g.userId === req.user.id).reverse())));
   app.get('/privacy/export', wrap(async (req, res) => {
     const uid = req.user.id;
-    const drive = await storage.list(uid, '').catch(() => []);
+    const n = notice(req.user.lang === 'hi' ? 'hi' : 'en');
     res.setHeader('content-disposition', 'attachment; filename="cura-my-data.json"');
     res.json({
-      exportedAt: now(), noticeVersion: NOTICE_VERSION, user: req.user, settings: db.settings[uid],
+      exportedAt: now(),
+      summary: { whatWeHold: n.dataWeCollect, whyWeUseIt: n.purposes, whoProcessesIt: n.processors, whereItIsStored: n.whereStored, howLongWeKeepIt: n.retention },
+      user: req.user, settings: db.settings[uid],
       consents: db.consents.filter((c) => c.userId === uid), walletBalance: engine.balance(uid),
-      transactions: db.txns.filter((t) => t.userId === uid), projects: db.projects.filter((p) => p.userId === uid),
-      sessions: db.sessions.filter((s) => s.userId === uid), renders: db.renders.filter((r) => r.userId === uid),
-      grievances: db.grievances.filter((g) => g.userId === uid), cloudDriveTopLevel: drive
+      transactions: db.txns.filter((t) => t.userId === uid), payments: db.orders.filter((o) => o.userId === uid),
+      projects: db.projects.filter((p) => p.userId === uid), sessions: db.sessions.filter((s) => s.userId === uid),
+      renders: db.renders.filter((r) => r.userId === uid), complaints: db.grievances.filter((g) => g.userId === uid),
+      notifications: db.notices.filter((x) => x.userId === uid), cloudDriveFiles: await storage.walk(uid).catch(() => [])
     });
   }));
   app.delete('/me', wrap(async (req, res) => {
     if (String(req.body?.confirm || '') !== req.user.email) return res.status(400).json({ error: 'Type your email to confirm.' });
-    const uid = req.user.id;
-    const s = engine.running(uid);
-    if (s) await engine.stop(s, 'Account deleted');
-    await storage.removeAll(uid);
-    const alias = pseudonym(uid);
-    // Keep tax records and consent proof, but with the person removed.
-    for (const t of db.txns) if (t.userId === uid) t.userId = alias;
-    for (const c of db.consents) if (c.userId === uid) c.userId = alias;
-    for (const g of db.grievances) if (g.userId === uid) { g.userId = alias; g.email = '[erased]'; }
-    db.projects = db.projects.filter((p) => p.userId !== uid);
-    db.sessions = db.sessions.filter((x) => x.userId !== uid);
-    db.renders = db.renders.filter((r) => r.userId !== uid);
-    delete db.wallets[uid];
-    delete db.settings[uid];
-    for (const [t, u] of Object.entries(db.tokens)) if (u === uid) delete db.tokens[t];
-    db.users = db.users.filter((u) => u.id !== uid);
-    db.erasureLog.push({ userIdHash: hash(uid), at: now() });
-    store.save();
+    await eraseUser(store, engine, storage, req.user.id, 'user request');
     res.json({ ok: true });
   }));
 
@@ -326,5 +450,5 @@ export function createApp(opts: { store: Store; gpu: GpuProvider; storage: Stora
     res.status(500).json({ error: 'Something went wrong.' });
   });
 
-  return { app, engine };
+  return { app, engine, payments };
 }

@@ -5,15 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createApp } from '../src/app.ts';
+import { sweepInactive } from '../src/erase.ts';
 import { ageOn } from '../src/privacy.ts';
+import { OutboxEmail } from '../src/providers/email.ts';
 import { MockGpuProvider } from '../src/providers/gpu.ts';
+import { MockPayments, signBody } from '../src/providers/payments.ts';
 import { LocalDiskStorage, cleanPath } from '../src/providers/storage.ts';
 import { Store } from '../src/store.ts';
 
 const store = new Store(null);
 const gpu = new MockGpuProvider({ failEveryNthFrame: 0 });
 const storage = new LocalDiskStorage(join(mkdtempSync(join(tmpdir(), 'cura-')), 'drive'));
-const { app, engine } = createApp({ store, gpu, storage, simulatedPayments: true });
+const email = new OutboxEmail(null);
+const payments = new MockPayments('test-secret');
+const { app, engine } = createApp({ store, gpu, storage, email, payments, devCodes: true });
 let base = '';
 let server: ReturnType<typeof app.listen>;
 
@@ -25,8 +30,21 @@ async function call(method: string, path: string, body?: unknown, tok?: string) 
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 const adultDob = '1995-04-12';
+/** Add credits through the same signed payment path the app uses. */
+async function topup(tok: string, amount: number) {
+  const o = await call('POST', '/payments/orders', { amount, method: 'UPI' }, tok);
+  assert.equal(o.status, 201, JSON.stringify(o.body));
+  return call('POST', `/payments/orders/${o.body.id}/simulate`, {}, tok);
+}
+/** Advance the clock while the desktop app keeps sending heartbeats. */
+async function runFor(minutes: number, idleSeconds = 0) {
+  for (let i = 0; i < minutes; i++) {
+    for (const s of store.db.sessions.filter((x) => x.state === 'running')) engine.heartbeat(s, idleSeconds);
+    await engine.advance(1);
+  }
+}
 async function signup(email: string, extra: Record<string, unknown> = {}) {
-  const r = await call('POST', '/auth/signup', { name: 'Test', email, dob: adultDob, consents: { service: true }, ...extra });
+  const r = await call('POST', '/auth/signup', { name: 'Test', email, dob: adultDob, consents: { service: true }, sample: false, ...extra });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   return r.body.token as string;
 }
@@ -62,7 +80,7 @@ describe('age and consent (DPDP)', () => {
   });
   it('exports and then erases a user', async () => {
     const t = await signup('gone@x.in');
-    await call('POST', '/wallet/topup', { amount: 20000 }, t);
+    await topup(t, 20000);
     await call('POST', '/projects', { name: 'Doomed', appId: 'blender' }, t);
     const ex = await call('GET', '/privacy/export', undefined, t);
     assert.equal(ex.body.user.email, 'gone@x.in');
@@ -82,15 +100,15 @@ describe('sessions and billing', () => {
     const p = (await call('POST', '/projects', { name: 'Ravel', appId: 'blender' }, t)).body;
     const low = await call('POST', '/sessions', { appId: 'blender', projectId: p.id }, t);
     assert.equal(low.body.code, 'low_credit');
-    await call('POST', '/wallet/topup', { amount: 20000 }, t); // ₹200 = 200 min of Blender at ₹60/h
+    await topup(t, 20000); // ₹200 = 200 min of Blender at ₹60/h
     const s = await call('POST', '/sessions', { appId: 'blender', projectId: p.id }, t);
     assert.equal(s.status, 201);
     assert.equal((await call('POST', '/sessions', { appId: 'resolve' }, t)).body.code, 'already_running');
-    await engine.advance(10);
+    await runFor(10);
     const st = (await call('GET', '/status', undefined, t)).body;
     assert.equal(st.balance, 20000 - 1000);
     assert.equal(st.session.billedMinutes, 10);
-    await engine.advance(500);
+    await runFor(500);
     const st2 = (await call('GET', '/status', undefined, t)).body;
     assert.equal(st2.session, null);
     assert.equal(st2.lastStopped.stopReason, 'Credits reached ₹0');
@@ -100,15 +118,15 @@ describe('sessions and billing', () => {
     const t = await signup('limit@x.in');
     const p = (await call('POST', '/projects', { name: 'L', appId: 'resolve' }, t)).body;
     await call('PATCH', '/projects/' + p.id, { monthlyLimit: 500 }, t); // ₹5
-    await call('POST', '/wallet/topup', { amount: 20000 }, t);
+    await topup(t, 20000);
     await call('POST', '/sessions', { appId: 'resolve', projectId: p.id }, t);
-    await engine.advance(10);
+    await runFor(10);
     const st = (await call('GET', '/status', undefined, t)).body;
     assert.equal(st.lastStopped.stopReason, 'Project spending limit reached');
   });
   it('rejects apps that are not available', async () => {
     const t = await signup('na@x.in');
-    await call('POST', '/wallet/topup', { amount: 200000 }, t);
+    await topup(t, 200000);
     assert.equal((await call('POST', '/sessions', { appId: 'unreal' }, t)).body.code, 'not_available');
   });
 });
@@ -116,7 +134,7 @@ describe('sessions and billing', () => {
 describe('renders', () => {
   it('runs queued renders on the mock GPU and bills per frame', async () => {
     const t = await signup('render@x.in');
-    await call('POST', '/wallet/topup', { amount: 50000 }, t);
+    await topup(t, 50000);
     const p = (await call('POST', '/projects', { name: 'R', appId: 'blender' }, t)).body;
     const r = (await call('POST', '/renders', { projectId: p.id, name: 'Stills', frames: 5 }, t)).body;
     await engine.advance(3);
@@ -138,5 +156,121 @@ describe('cloud drive', () => {
     assert.throws(() => cleanPath('../other-user/x'));
     const bad = await call('GET', '/drive?path=' + encodeURIComponent('../../etc'), undefined, t);
     assert.equal(bad.status, 400);
+  });
+});
+
+describe('auto-stops', () => {
+  it('stops after 20 minutes idle', async () => {
+    const t = await signup('idle@x.in');
+    await topup(t, 50000);
+    await call('POST', '/sessions', { appId: 'blender' }, t);
+    await runFor(25, 21 * 60);
+    const st = (await call('GET', '/status', undefined, t)).body;
+    assert.equal(st.session, null);
+    assert.equal(st.lastStopped.stopReason, 'Idle for 20 minutes');
+    assert.ok(st.unread > 0, 'user is told why it stopped');
+  });
+  it('stops after 5 minutes without a heartbeat', async () => {
+    const t = await signup('offline@x.in');
+    await topup(t, 50000);
+    await call('POST', '/sessions', { appId: 'blender' }, t);
+    await engine.advance(6);
+    const st = (await call('GET', '/status', undefined, t)).body;
+    assert.equal(st.lastStopped.stopReason, 'Offline for 5 minutes');
+  });
+});
+
+describe('payments (simulated)', () => {
+  it('credits only verified, exact, first-time payments', async () => {
+    const t = await signup('pay@x.in');
+    assert.equal((await call('POST', '/payments/orders', { amount: 12345 }, t)).status, 400);
+    const o = (await call('POST', '/payments/orders', { amount: 50000 }, t)).body;
+    const ev = { orderId: o.id, paymentId: 'pay_1', amount: 50000, status: 'captured' };
+    const raw = JSON.stringify(ev);
+    const post = (body: string, sig: string) => fetch(base + '/payments/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': sig }, body });
+    assert.equal((await post(raw, 'forged')).status, 400);
+    assert.equal((await post(raw, signBody('test-secret', raw))).status, 200);
+    assert.equal((await post(raw, signBody('test-secret', raw))).status, 200); // replay
+    assert.equal((await call('GET', '/wallet', undefined, t)).body.balance, 50000);
+    const o2 = (await call('POST', '/payments/orders', { amount: 20000 }, t)).body;
+    const wrong = JSON.stringify({ orderId: o2.id, paymentId: 'pay_2', amount: 99, status: 'captured' });
+    await post(wrong, signBody('test-secret', wrong));
+    assert.equal((await call('GET', '/wallet', undefined, t)).body.balance, 50000, 'wrong amount not credited');
+    const failed = await call('POST', '/payments/orders/' + o2.id + '/simulate', { outcome: 'fail' }, t);
+    assert.equal(failed.body.order.status, 'failed');
+    assert.equal(failed.body.balance, 50000);
+    assert.ok((await call('GET', '/wallet', undefined, t)).body.txns.every((x: { simulated: boolean }) => x.simulated));
+  });
+});
+
+describe('sign-in and account', () => {
+  it('signs in with a one-time email code', async () => {
+    await signup('otp@x.in');
+    const r = await call('POST', '/auth/login', { email: 'otp@x.in' });
+    assert.match(r.body.devCode, /^\d{6}$/);
+    assert.equal((await call('POST', '/auth/verify', { email: 'otp@x.in', code: '000000' })).status, 400);
+    const ok = await call('POST', '/auth/verify', { email: 'otp@x.in', code: r.body.devCode });
+    assert.equal(ok.status, 200);
+    assert.ok(ok.body.token);
+    assert.equal((await call('POST', '/auth/verify', { email: 'otp@x.in', code: r.body.devCode })).status, 400, 'code works once');
+    assert.ok(!JSON.stringify(store.db.otps).includes(r.body.devCode), 'codes stored hashed');
+  });
+  it('changes email only after a code sent to the new address', async () => {
+    const t = await signup('old@x.in');
+    const r = await call('POST', '/me/email', { email: 'new@x.in' }, t);
+    assert.ok(email.sent.some((m) => m.to === 'new@x.in'));
+    assert.equal((await call('POST', '/me/email/verify', { email: 'new@x.in', code: '111111' }, t)).status, 400);
+    const ok = await call('POST', '/me/email/verify', { email: 'new@x.in', code: r.body.devCode }, t);
+    assert.equal(ok.body.user.email, 'new@x.in');
+  });
+  it('keeps each user\'s data separate', async () => {
+    const a = await signup('a1@x.in');
+    const b = await signup('b1@x.in');
+    const p = (await call('POST', '/projects', { name: 'Secret', appId: 'blender' }, a)).body;
+    assert.equal((await call('GET', '/projects/' + p.id, undefined, b)).status, 404);
+    assert.equal((await call('GET', '/search?q=secret', undefined, b)).body.length, 0);
+    assert.equal((await call('GET', '/search?q=secret', undefined, a)).body[0].kind, 'Project');
+  });
+});
+
+describe('sample projects', () => {
+  it('seeds the sample set on sign-up and removes it cleanly', async () => {
+    const t = await signup('sample@x.in', { sample: true });
+    const ps = (await call('GET', '/projects', undefined, t)).body;
+    assert.equal(ps.length, 6);
+    const st = (await call('GET', '/status', undefined, t)).body;
+    assert.equal(st.balance, 124050);
+    const found = (await call('GET', '/search?q=textures', undefined, t)).body;
+    assert.ok(found.some((x: { kind: string }) => x.kind === 'File'));
+    await call('POST', '/sample/remove', {}, t);
+    assert.equal((await call('GET', '/projects', undefined, t)).body.length, 0);
+    await call('POST', '/sample/add', {}, t);
+    assert.equal((await call('GET', '/status', undefined, t)).body.balance, 124050, 'adding samples back never adds credit');
+  });
+});
+
+describe('privacy extras', () => {
+  it('has a Hindi notice and logs complaints with a 30-day due date', async () => {
+    const hi = (await call('GET', '/privacy/notice?lang=hi')).body;
+    assert.equal(hi.lang, 'hi');
+    const t = await signup('griev@x.in');
+    const g = await call('POST', '/grievances', { email: 'griev@x.in', subject: 'Delete my data', body: 'Please' });
+    assert.match(g.body.ticket, /^CUR-\d+$/);
+    const days = (new Date(g.body.dueAt).getTime() - Date.now()) / 86400000;
+    assert.ok(days > 29 && days <= 30);
+    assert.ok(t);
+  });
+  it('warns inactive accounts 48 hours before erasing them', async () => {
+    const t = await signup('sleepy@x.in');
+    const u = store.db.users.find((x) => x.email === 'sleepy@x.in')!;
+    const threeYears = 3 * 365 * 86400000;
+    u.lastActiveAt = new Date(Date.now() - threeYears + 3600000).toISOString(); // 1 h short of 3 years
+    const r1 = await sweepInactive(store, engine, storage, email);
+    assert.equal(r1.warned, 1);
+    assert.ok(email.sent.some((m) => m.to === 'sleepy@x.in' && /48 hours/.test(m.subject)));
+    assert.equal((await sweepInactive(store, engine, storage, email)).erased, 0, 'not before 48 h');
+    const later = new Date(Date.now() + 49 * 3600000);
+    assert.equal((await sweepInactive(store, engine, storage, email, later)).erased, 1);
+    assert.equal((await call('GET', '/me', undefined, t)).status, 401);
   });
 });

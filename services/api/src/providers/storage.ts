@@ -14,6 +14,8 @@ export interface StorageProvider {
   /** DPDP erasure: delete everything stored for the user. */
   removeAll(userId: string): Promise<void>;
   usage(userId: string): Promise<number>;
+  /** Every file and folder, for search. */
+  walk(userId: string): Promise<DriveEntry[]>;
 }
 
 /** Rejects "..", absolute paths and anything that escapes the user's folder. */
@@ -59,6 +61,14 @@ export class LocalDiskStorage implements StorageProvider {
   }
   async removeAll(userId: string) { await rm(this.dir(userId), { recursive: true, force: true }); }
   async usage(userId: string) { return this.size(this.dir(userId)); }
+  async walk(userId: string) {
+    const out: DriveEntry[] = [];
+    const go = async (p: string) => {
+      for (const e of await this.list(userId, p)) { out.push(e); if (e.isFolder && out.length < 5000) await go(e.path); }
+    };
+    await go('');
+    return out;
+  }
   private async size(d: string): Promise<number> {
     let total = 0;
     let names: string[] = [];
@@ -77,6 +87,8 @@ export class LocalDiskStorage implements StorageProvider {
  */
 export async function makeS3Storage(bucket: string, region: string): Promise<StorageProvider> {
   const s3 = await import('@aws-sdk/client-s3');
+  // DPDP s.16: personal data stays in India.
+  if (!/^ap-south-(1|2)$/.test(region) && !process.env.S3_ENDPOINT) console.warn(`[cura] WARNING: S3 region ${region} is outside India. Use ap-south-1 (Mumbai).`);
   const client = new s3.S3Client({ region, endpoint: process.env.S3_ENDPOINT || undefined, forcePathStyle: !!process.env.S3_ENDPOINT });
   const key = (u: string, p: string) => `users/${safeUser(u)}/${cleanPath(p)}`;
   const listAll = async (prefix: string) => {
@@ -98,18 +110,22 @@ export async function makeS3Storage(bucket: string, region: string): Promise<Sto
       const files = (r.Contents || []).filter((o) => o.Key !== prefix && !o.Key!.endsWith('/.keep')).map((o) => { const name = o.Key!.slice(prefix.length); return { name, path: cleanPath(p + '/' + name), isFolder: false, size: o.Size || 0, modifiedAt: o.LastModified?.toISOString() || '' }; });
       return [...folders, ...files];
     },
-    async put(u, p, data) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p), Body: data })); },
+    async put(u, p, data) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p), Body: data, ServerSideEncryption: 'AES256' })); },
     async get(u, p) {
       const r = await client.send(new s3.GetObjectCommand({ Bucket: bucket, Key: key(u, p) }));
       return Buffer.from(await r.Body!.transformToByteArray());
     },
-    async mkdir(u, p) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p) + '/.keep', Body: '' })); },
+    async mkdir(u, p) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p) + '/.keep', Body: '', ServerSideEncryption: 'AES256' })); },
     async remove(u, p) {
       for (const o of await listAll(key(u, p))) await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: o.Key! }));
     },
     async removeAll(u) {
       for (const o of await listAll(`users/${safeUser(u)}/`)) await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: o.Key! }));
     },
-    async usage(u) { return (await listAll(`users/${safeUser(u)}/`)).reduce((t, o) => t + (o.Size || 0), 0); }
+    async usage(u) { return (await listAll(`users/${safeUser(u)}/`)).reduce((t, o) => t + (o.Size || 0), 0); },
+    async walk(u) {
+      const base = `users/${safeUser(u)}/`;
+      return (await listAll(base)).filter((o) => !o.Key!.endsWith('/.keep')).map((o) => { const path = o.Key!.slice(base.length); return { name: path.split('/').pop()!, path, isFolder: false, size: o.Size || 0, modifiedAt: o.LastModified?.toISOString() || '' }; });
+    }
   };
 }

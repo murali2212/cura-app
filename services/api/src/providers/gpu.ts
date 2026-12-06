@@ -22,7 +22,7 @@ export class MockGpuProvider implements GpuProvider {
     await new Promise((r) => setTimeout(r, this.opts.startDelayMs ?? 0));
     const machineId = 'mock-' + randomUUID().slice(0, 8);
     this.machines.add(machineId);
-    return { machineId, gpu: 'RTX 4090 · 24 GB (simulated)', region: o.region };
+    return { machineId, gpu: 'NVIDIA L4 · 24 GB (simulated)', region: o.region };
   }
   async stop(machineId: string) { this.machines.delete(machineId); }
   async renderFrame(_m: string | null, frame: number) {

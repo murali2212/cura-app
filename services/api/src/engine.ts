@@ -5,6 +5,9 @@ import type { Paise, Render, Session } from './types.ts';
 export const MIN_LAUNCH_MINUTES = 15;
 export const RENDER_FRAME_COST: Paise = 120; // ₹1.20 per frame (placeholder price)
 export const FRAMES_PER_MINUTE = 2;
+export const IDLE_STOP_MINUTES = 20;
+export const OFFLINE_STOP_MINUTES = 5;
+export const INACTIVE_DAYS = 3 * 365;
 
 export class LaunchError extends Error {
   constructor(public code: string, msg: string) { super(msg); }
@@ -17,6 +20,17 @@ export class LaunchError extends Error {
 export class Engine {
   constructor(private store: Store, private gpu: GpuProvider) {}
   get db() { return this.store.db; }
+
+  notify(userId: string, kind: import('./types.ts').Notice['kind'], title: string, body: string) {
+    this.db.notices.unshift({ id: id(), userId, kind, title, body, at: now(), read: false });
+    if (this.db.notices.length > 2000) this.db.notices.length = 2000;
+  }
+
+  /** Cura on the PC checks in every few seconds with how long the user has been idle. */
+  heartbeat(s: Session, idleSeconds: number) {
+    s.minutesSinceHeartbeat = 0;
+    s.idleMinutes = Math.max(0, Math.floor((Number(idleSeconds) || 0) / 60));
+  }
 
   balance(userId: string): Paise { return this.db.wallets[userId] ?? 0; }
 
@@ -42,7 +56,7 @@ export class Engine {
       if (p.monthlyLimit > 0 && p.spent >= p.monthlyLimit) throw new LaunchError('limit', 'This project has reached its monthly spending limit.');
       p.openedAt = now();
     }
-    const s: Session = { id: id(), userId, appId, projectId, machineId: '', ratePerHour: app.ratePerHour, startedAt: now(), billedMinutes: 0, cost: 0, state: 'starting' };
+    const s: Session = { id: id(), userId, appId, projectId, machineId: '', ratePerHour: app.ratePerHour, startedAt: now(), billedMinutes: 0, cost: 0, state: 'starting', idleMinutes: 0, minutesSinceHeartbeat: 0 };
     this.db.sessions.unshift(s);
     this.store.save();
     const m = await this.gpu.start({ appId, region: 'Mumbai' });
@@ -62,6 +76,7 @@ export class Engine {
     const proj = this.db.projects.find((p) => p.id === s.projectId);
     // Wallet was charged minute by minute; record one statement line now.
     this.db.txns.unshift({ id: id(), userId: s.userId, at: now(), what: `${app.name} session${proj ? ' · ' + proj.name : ''} · ${s.billedMinutes} min${reason !== 'Stopped by you' ? ' · ' + reason.toLowerCase() : ''}`, amount: -s.cost, balanceAfter: this.balance(s.userId) });
+    if (reason !== 'Stopped by you') this.notify(s.userId, 'session', `${app.name} stopped: ${reason}`, `The session ran ${s.billedMinutes} min and cost ₹${(s.cost / 100).toFixed(2)}. Your work on Cloud Drive is saved.`);
     this.store.save();
   }
 
@@ -76,6 +91,10 @@ export class Engine {
 
   private async chargeMinute(s: Session) {
     const perMin = Math.round(s.ratePerHour / 60);
+    s.minutesSinceHeartbeat += 1;
+    if (s.minutesSinceHeartbeat >= OFFLINE_STOP_MINUTES) { await this.stop(s, 'Offline for 5 minutes'); return; }
+    const idleOn = this.db.settings[s.userId]?.idleStop !== false;
+    if (idleOn && s.idleMinutes >= IDLE_STOP_MINUTES) { await this.stop(s, 'Idle for 20 minutes'); return; }
     const bal = this.balance(s.userId);
     if (bal < perMin) { await this.stop(s, 'Credits reached ₹0'); return; }
     this.db.wallets[s.userId] = bal - perMin;
@@ -87,7 +106,9 @@ export class Engine {
       p.minutesUsed += 1;
       if (p.monthlyLimit > 0 && p.spent >= p.monthlyLimit) { await this.stop(s, 'Project spending limit reached'); return; }
     }
-    if (this.balance(s.userId) < perMin) await this.stop(s, 'Credits reached ₹0');
+    if (this.balance(s.userId) < perMin) { await this.stop(s, 'Credits reached ₹0'); return; }
+    const left = Math.floor(this.balance(s.userId) / perMin);
+    if (left === MIN_LAUNCH_MINUTES && this.db.settings[s.userId]?.warnLowCredit !== false) this.notify(s.userId, 'credit', '15 minutes of credit left', 'Add credits to keep working. The session stops at ₹0 and your work is saved.');
   }
 
   private async renderMinute(userId: string) {
@@ -110,6 +131,8 @@ export class Engine {
       if (p) p.spent += RENDER_FRAME_COST;
     }
     if (r.state === 'rendering' && r.done >= r.frames) r.state = 'done';
+    if (r.state === 'done') this.notify(userId, 'render', `Render finished · ${r.name}`, `${r.frames} frames, ₹${(r.cost / 100).toFixed(2)}.`);
+    if (r.state === 'failed') this.notify(userId, 'render', `Render failed · ${r.name}`, `${r.error ?? 'Unknown error'}. Stopped at frame ${r.done} of ${r.frames}. You can re-run it.`);
     if (r.state !== 'rendering' && r.cost > 0) {
       const p = this.db.projects.find((x) => x.id === r!.projectId);
       this.db.txns.unshift({ id: id(), userId, at: now(), what: `Render · ${p?.name ?? 'project'} · ${r.name}, ${r.done} frames${r.state === 'failed' ? ' (failed)' : ''}`, amount: -r.cost, balanceAfter: this.balance(userId) });

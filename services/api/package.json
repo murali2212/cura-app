@@ -7,7 +7,9 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "test": "node --import tsx --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "breach": "tsx scripts/breach.ts",
+    "grievances": "tsx scripts/grievance-reply.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
