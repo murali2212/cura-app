@@ -56,10 +56,17 @@ export async function seedSample(db: Db, userId: string, ownerName: string, owne
     ({ id: id(), userId, appId, projectId: p.id, machineId: '', ratePerHour: rate, startedAt: ago(min), endedAt: ago(min - len), billedMinutes: len, cost: Math.round((rate / 60) * len), state: 'stopped', stopReason: reason, idleMinutes: 0, minutesSinceHeartbeat: 0 });
   db.sessions.push(S(ravel, 'blender', 200, 47, 6000, 'Stopped by you'), S(made[1], 'resolve', 1500, 77, 7500, 'Idle for 20 minutes'), S(tide, 'blender', 2900, 95, 6000, 'Stopped by you'));
 
+  db.notices.unshift(
+    { id: id(), userId, kind: 'render', title: 'Render finished · Ravel walkthrough', body: '240 frames, ₹288.00.', at: ago(200), read: false },
+    { id: id(), userId, kind: 'session', title: 'DaVinci Resolve stopped: Idle for 20 minutes', body: 'The session ran 77 min and cost ₹96.25. Your work on Cloud Drive is saved.', at: ago(1423), read: true }
+  );
   if (!withWallet) return;
   // Wallet history, oldest first, so balances add up to ₹1,240.50.
   const hist: [number, string, number, boolean?][] = [
     [23040, 'Test credits added · UPI', 200000, true],
+    [10000, 'Resolve session · Kiln Ceramics Ad · 13 min', -1625],
+    [8600, 'Blender session · Monsoon Title · 193 min', -19300],
+    [8400, 'Render · Monsoon Title · Rain test, 7 frames', -840],
     [4320, 'Blender session · Tidepool Spin · 95 min', -9500],
     [1500, 'Resolve session · Lantern Short · 77 min · idle for 20 minutes', -9625],
     [1440, 'Render · Ravel Apartment · Bedroom stills, 12 frames (failed)', -1440],
@@ -69,8 +76,7 @@ export async function seedSample(db: Db, userId: string, ownerName: string, owne
   ];
   let bal = 0;
   const rows = hist.map(([m, what, amount, sim]) => { bal += amount; return { id: id(), userId, at: ago(m), what, amount, balanceAfter: bal, simulated: !!sim }; });
-  const fix = 124050 - bal; // top the history up to the design's balance
-  if (fix) { rows.push({ id: id(), userId, at: ago(60), what: 'Test credits added · UPI', amount: fix, balanceAfter: 124050, simulated: true }); }
+  if (bal !== 124050) throw new Error('sample wallet history must end at ₹1,240.50');
   db.txns.unshift(...rows.reverse());
   db.wallets[userId] = 124050;
 }

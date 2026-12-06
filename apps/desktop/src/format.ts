@@ -51,3 +51,11 @@ export const ARTS = [
 export const NO_COVER = 'repeating-linear-gradient(135deg, #161616 0 14px, #1A1A1A 14px 28px)';
 export const HERO_ART = 'radial-gradient(ellipse at 72% 38%, #8E0E15 0%, #3A070A 34%, #0A0A0A 74%)';
 export const coverArt = (c: number | null) => (c == null ? NO_COVER : ARTS[c] ?? NO_COVER);
+
+/** Preview media for a project: a looping video, or a still image that slowly zooms. Files live in public/previews. */
+export interface Preview { video?: string; poster?: string; image?: string }
+const STILLS = new Set(['lantern']);
+export const preview = (key?: string | null): Preview | null => {
+  if (!key) return null;
+  return STILLS.has(key) ? { image: `./previews/${key}.jpg` } : { video: `./previews/${key}.mp4`, poster: `./previews/${key}-poster.jpg` };
+};

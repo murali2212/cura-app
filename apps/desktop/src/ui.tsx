@@ -1,10 +1,13 @@
-import { createContext, useContext, useEffect, type CSSProperties, type ReactNode } from 'react';
-import type { App, Project, Settings, Status, User } from './api';
-import { ago, coverArt } from './format';
+import { createContext, useContext, useEffect, useRef, type CSSProperties, type MouseEvent, type ReactNode } from 'react';
+import type { App, Project, Session, Settings, Status, User } from './api';
+import { ago, coverArt, preview } from './format';
 
 // ---- app-wide context ------------------------------------------------------
-export type Page = 'home' | 'apps' | 'projects' | 'project' | 'drive' | 'renders' | 'billing' | 'settings';
-export type Dialog = null | { kind: 'credits' } | { kind: 'cover'; projectId: string } | { kind: 'newProject' } | { kind: 'newRender'; projectId?: string };
+export type Page = 'home' | 'projects' | 'project' | 'drive' | 'renders' | 'billing' | 'settings';
+export type Dialog = null
+  | { kind: 'credits' } | { kind: 'cover'; projectId: string } | { kind: 'newProject' } | { kind: 'newRender'; projectId?: string }
+  | { kind: 'lowCredit'; appId: string } | { kind: 'swap'; appId: string; projectId: string | null }
+  | { kind: 'stopped'; session: Session } | { kind: 'search' };
 
 export interface Cura {
   user: User;
@@ -13,12 +16,15 @@ export interface Cura {
   apps: App[];
   projects: Project[];
   page: Page;
-  /** Selected item for the page: a project id on 'project', an app id on 'apps'. */
+  /** Selected item for the page: a project id on 'project', a folder on 'drive', a section on 'settings'. */
   sel: string | null;
   go: (p: Page, sel?: string) => void;
   open: (d: Dialog) => void;
   launch: (appId: string, projectId?: string | null) => Promise<void>;
   stop: () => Promise<void>;
+  /** Bring the running app's own window to the front. */
+  showWindow: () => void;
+  notifyMe: (appId: string) => void;
   refresh: () => Promise<void>;
   toast: (msg: string, err?: boolean) => void;
   setSettings: (s: Settings) => void;
@@ -40,8 +46,52 @@ export const Icon = {
   queue: <I size={18} d={<path d="M4 7h16M4 12h16M4 17h10M19 15v6M16 18h6" />} />,
   more: <I fill size={18} d={<><circle cx="5" cy="12" r="1.9" /><circle cx="12" cy="12" r="1.9" /><circle cx="19" cy="12" r="1.9" /></>} />,
   folder: <I size={16} d={<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />} />,
-  up: <I size={16} d={<path d="M12 19V5M5 12l7-7 7 7" />} />
+  up: <I size={16} d={<path d="M12 19V5M5 12l7-7 7 7" />} />,
+  image: <I size={17} d={<><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="M21 16l-5-5-9 9" /></>} />,
+  info: <I size={17} d={<><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 7.5v.5" /></>} />,
+  window: <I size={16} d={<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18" /></>} />,
+  stop: <I fill size={13} d={<rect x="5" y="5" width="14" height="14" rx="2" />} />,
+  gear: <I size={16} d={<><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></>} />,
+  shield: <I size={16} d={<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />} />,
+  wallet: <I size={16} d={<><rect x="3" y="6" width="18" height="14" rx="2" /><path d="M16 13h2M3 10h18" /></>} />,
+  out: <I size={16} d={<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H4" />} />,
+  file: <I size={16} d={<><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z" /><path d="M14 3v5h5" /></>} />,
+  film: <I size={16} d={<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></>} />
 };
+
+/**
+ * Glass button. `chrome` adds the moving silver rim, the light that follows
+ * the cursor and the icon in a counter-rotating chrome ring (Home hero only).
+ */
+export function Glass(props: { chrome?: boolean; primary?: boolean; icon?: ReactNode; big?: boolean; label?: string; disabled?: boolean; onClick?: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const move = (e: MouseEvent) => {
+    const r = ref.current!.getBoundingClientRect();
+    ref.current!.style.setProperty('--mx', `${e.clientX - r.left}px`);
+    ref.current!.style.setProperty('--my', `${e.clientY - r.top}px`);
+  };
+  return (
+    <button ref={ref} aria-label={props.label} disabled={props.disabled} onClick={props.onClick} onMouseMove={props.chrome ? move : undefined}
+      className={`btn glass${props.big ? ' big' : ''}${props.primary ? ' primary' : ''}${props.chrome ? ' chrome' : ''}${props.icon ? ' has-icon' : ''}`}>
+      {props.icon && (props.chrome ? <span className="ring" aria-hidden="true"><span className="ico">{props.icon}</span></span> : props.icon)}
+      <span>{props.children}</span>
+    </button>
+  );
+}
+
+/** A project's preview: looping muted video, or a still with a slow zoom. Falls back to its cover. */
+export function Media({ p, active = true, cover = true }: { p: Project; active?: boolean; cover?: boolean }) {
+  const pv = preview(p.preview);
+  const v = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const el = v.current;
+    if (!el) return;
+    if (active) el.play().catch(() => {}); else el.pause();
+  }, [active, pv?.video]);
+  if (pv?.video) return <video ref={v} className="media" src={pv.video} poster={pv.poster} muted loop playsInline autoPlay={active} preload="metadata" aria-hidden="true" />;
+  if (pv?.image) return <div className="media still" style={{ backgroundImage: `url(${pv.image})` }} aria-hidden="true" />;
+  return cover ? <div className="media" style={{ background: coverArt(p.cover) }} aria-hidden="true" /> : null;
+}
 
 // ---- building blocks -------------------------------------------------------
 export function Block(props: { span?: number; title?: string; note?: string; link?: string; onLink?: () => void; action?: ReactNode; bare?: boolean; children: ReactNode }) {
@@ -121,19 +171,18 @@ export function Modal(props: { label: string; kicker: string; title: string; onC
 
 // ---- cards -----------------------------------------------------------------
 export function ProjectCard({ p, w, h, showBar = true }: { p: Project; w: number | string; h: number; showBar?: boolean }) {
-  const { go, open, apps } = useCura();
-  const none = p.cover == null;
+  const { go, apps } = useCura();
+  const hasMedia = !!p.preview || p.cover != null;
   const app = apps.find((a) => a.id === p.appId);
   const big = typeof w === 'string' || w >= 300;
   const pct = p.monthlyLimit ? Math.min(100, Math.round((p.spent / p.monthlyLimit) * 100)) : 0;
   return (
-    <article tabIndex={0} aria-label={p.name} className={`card${big ? ' big' : ''}${none ? ' nocover' : ''}`} style={{ width: w, height: h, cursor: 'pointer' }}
+    <article tabIndex={0} aria-label={p.name} className={`card${big ? ' big' : ''}${hasMedia ? '' : ' nocover'}`} style={{ width: w, height: h, cursor: 'pointer' }}
       onClick={() => go('project', p.id)} onKeyDown={(e) => { if (e.key === 'Enter') go('project', p.id); }}>
-      <div className="art" style={{ background: coverArt(p.cover) }} />
-      {!none && <div className="scrim" />}
-      {none && <button className="add-cover" onClick={(e) => { e.stopPropagation(); open({ kind: 'cover', projectId: p.id }); }}>{Icon.plus}Add cover</button>}
+      {hasMedia && <Media p={p} />}
+      {hasMedia && <div className="scrim" />}
       <div className="cap" style={{ bottom: showBar ? 14 : 11 }}>
-        {(none || p.showTitleOnCover) && <strong className={none ? 't-plain' : 't-cover'}>{p.name}</strong>}
+        {(!hasMedia || p.showTitleOnCover) && <strong className={hasMedia ? 't-cover' : 't-plain'}>{p.name}</strong>}
         <span className="meta">{(app?.name.replace('DaVinci ', '') ?? p.appId) + ' · ' + ago(p.openedAt)}</span>
       </div>
       {showBar && <div className="bar"><div style={{ width: pct + '%' }} /></div>}
@@ -141,26 +190,26 @@ export function ProjectCard({ p, w, h, showBar = true }: { p: Project; w: number
   );
 }
 
-export function AppCard({ a, w, h, big }: { a: App; w: number; h: number; big?: boolean }) {
-  const { go, status, launch } = useCura();
+export function AppCard({ a, w, h }: { a: App; w: number; h: number }) {
+  const { status, launch, showWindow, notifyMe } = useCura();
   const running = status?.session?.appId === a.id;
-  const st = running ? 'Running' : a.status === 'available' ? 'Available' : a.status === 'coming_soon' ? 'Coming soon' : 'Planned';
   const planned = a.status === 'planned';
-  const meta = a.ratePerHour ? `₹${a.ratePerHour / 100}/h · billed per minute` : st;
+  const st = running ? 'Running' : a.status === 'available' ? 'Available' : a.status === 'coming_soon' ? 'Coming soon' : 'Planned';
+  const meta = a.ratePerHour ? `₹${a.ratePerHour / 100}/h · per minute` : st;
   return (
-    <article tabIndex={0} aria-label={a.name} className="card" style={{ width: w, height: h, cursor: 'pointer' }} onClick={() => go('apps', a.id)} onKeyDown={(e) => { if (e.key === 'Enter') go('apps', a.id); }}>
+    <article aria-label={a.name} className="card app" style={{ width: w, height: h }}>
       <div className="art" style={{ background: a.art, opacity: planned ? 0.32 : 1, filter: planned ? 'grayscale(1)' : undefined }} />
       <div className="scrim" />
-      <span className="badge">{st}</span>
+      <span className="badge">{running && <span className="dot-live" />}{st}</span>
       <div className="cap" style={{ bottom: 12 }}>
         <strong style={{ fontSize: 20, lineHeight: 1, fontWeight: 900, letterSpacing: '-0.02em', color: planned ? '#BDBDBD' : undefined }}>{a.name}</strong>
         <span className="meta">{meta}</span>
-        {big && a.status === 'available' && (
-          <button className={`btn ${running ? 'light' : 'primary'}`} style={{ marginTop: 10, alignSelf: 'flex-start', height: 38 }}
-            onClick={(e) => { e.stopPropagation(); if (!running) launch(a.id, null); }}>
-            {running ? 'Running' : <>{Icon.play} Launch</>}
-          </button>
-        )}
+        <span style={{ marginTop: 10 }}>
+          {running ? <button className="btn glass xs" onClick={showWindow}>{Icon.window}Show window</button>
+            : a.status === 'available' ? <button className="btn glass xs primary" onClick={() => launch(a.id, null)}>{Icon.play}Launch</button>
+            : a.status === 'coming_soon' ? <button className="btn glass xs" onClick={() => notifyMe(a.id)}>{Icon.bell}Notify me</button>
+            : <button className="btn glass xs" disabled>Planned</button>}
+        </span>
       </div>
     </article>
   );

@@ -1,11 +1,17 @@
 // Cura desktop shell. Opens the Control Center window and keeps Cura in the
 // system tray when the window is closed, so sessions and renders keep running.
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, powerMonitor, screen } = require('electron');
 const path = require('node:path');
 
 let win = null;
 let tray = null;
+let overlay = null;
+let overlayOn = false; // off by default; the page turns it on from Settings
+let session = null;    // { app, project, startedAt, cost, ratePerHour } from the page
 let quitting = false;
+const startedHidden = process.argv.includes('--hidden'); // started with Windows
+
+function showWin() { if (!win) return; win.show(); win.focus(); }
 
 function createWindow() {
   win = new BrowserWindow({
@@ -13,6 +19,7 @@ function createWindow() {
     height: 900,
     minWidth: 1100,
     minHeight: 700,
+    show: !startedHidden,
     backgroundColor: '#0A0A0A',
     title: 'Cura',
     autoHideMenuBar: true,
@@ -20,7 +27,8 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      backgroundThrottling: false // keep heartbeats going while in the tray
     }
   });
   const devUrl = process.env.CURA_DEV_URL;
@@ -29,10 +37,11 @@ function createWindow() {
 
   // Links open in the normal browser, never inside Cura.
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e, url) => { if (url !== win.webContents.getURL()) { e.preventDefault(); shell.openExternal(url); } });
   win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
 }
 
-function createTray() {
+function dotIcon() {
   // 16x16 red dot, drawn in code so no binary asset is needed.
   const size = 16;
   const buf = Buffer.alloc(size * size * 4);
@@ -41,19 +50,66 @@ function createTray() {
     const inside = (x - 7.5) ** 2 + (y - 7.5) ** 2 <= 36;
     buf[i] = 0x2F; buf[i + 1] = 0x26; buf[i + 2] = 0xE3; buf[i + 3] = inside ? 255 : 0; // BGRA
   }
-  tray = new Tray(nativeImage.createFromBitmap(buf, { width: size, height: size }));
-  tray.setToolTip('Cura');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Cura', click: () => { win.show(); win.focus(); } },
-    { type: 'separator' },
-    { label: 'Quit Cura', click: () => { quitting = true; app.quit(); } }
-  ]));
-  tray.on('click', () => { win.show(); win.focus(); });
+  return nativeImage.createFromBitmap(buf, { width: size, height: size });
 }
+
+const fmtTime = (iso) => {
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  return [s / 3600 | 0, (s / 60 | 0) % 60, s % 60].map((n) => String(n).padStart(2, '0')).join(':');
+};
+
+function updateTray() {
+  if (!tray) return;
+  const items = [{ label: 'Open Cura', click: showWin }, { type: 'separator' }];
+  if (session) {
+    items.push(
+      { label: `${session.app}${session.project ? ' · ' + session.project : ''}`, enabled: false },
+      { label: `${fmtTime(session.startedAt)} · ₹${(session.cost / 100).toFixed(2)} · ₹${session.ratePerHour / 100}/h`, enabled: false },
+      { label: 'Stop session', click: () => win && win.webContents.send('cura:stop') },
+      { type: 'separator' }
+    );
+  } else items.push({ label: 'No app running', enabled: false }, { type: 'separator' });
+  items.push({ label: 'Quit Cura', click: () => { quitting = true; app.quit(); } });
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+  tray.setToolTip(session ? `Cura · ${session.app} running · ₹${(session.cost / 100).toFixed(2)}` : 'Cura');
+}
+
+function createTray() {
+  tray = new Tray(dotIcon());
+  tray.on('click', showWin);
+  updateTray();
+  setInterval(() => { if (session) updateTray(); }, 15000); // keep the time in the menu fresh
+}
+
+function syncOverlay() {
+  const want = overlayOn && !!session;
+  if (!want) { if (overlay) { overlay.destroy(); overlay = null; } return; }
+  if (!overlay) {
+    const area = screen.getPrimaryDisplay().workArea;
+    overlay = new BrowserWindow({
+      width: 300, height: 44, x: area.x + area.width - 320, y: area.y + 20,
+      frame: false, transparent: true, resizable: false, alwaysOnTop: true, skipTaskbar: true, focusable: false, show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    overlay.setAlwaysOnTop(true, 'screen-saver');
+    overlay.loadFile(path.join(__dirname, 'overlay.html'));
+    overlay.once('ready-to-show', () => overlay && overlay.showInactive());
+    overlay.webContents.once('did-finish-load', () => pushOverlay());
+  } else pushOverlay();
+}
+function pushOverlay() { if (overlay && session) overlay.webContents.executeJavaScript(`render(${JSON.stringify(session)})`).catch(() => {}); }
+
+ipcMain.handle('cura:idle-seconds', () => powerMonitor.getSystemIdleTime());
+ipcMain.on('cura:session', (_e, s) => { session = s; updateTray(); syncOverlay(); });
+ipcMain.on('cura:overlay', (_e, on) => { overlayOn = !!on; syncOverlay(); });
+ipcMain.on('cura:boot', (_e, on) => {
+  // Start with Windows, quietly in the tray.
+  if (process.platform === 'win32' || process.platform === 'darwin') app.setLoginItemSettings({ openAtLogin: !!on, args: ['--hidden'] });
+});
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+  app.on('second-instance', showWin);
   app.whenReady().then(() => { createWindow(); createTray(); });
   app.on('before-quit', () => { quitting = true; });
 }

@@ -7,6 +7,7 @@ import { PageHead } from './common';
 export default function Drive() {
   const { sel, settings, toast, refresh } = useCura();
   const [path, setPath] = useState(sel ?? '');
+  useEffect(() => { setPath(sel ?? ''); }, [sel]);
   const [entries, setEntries] = useState<DriveEntry[]>([]);
   const [roots, setRoots] = useState<DriveEntry[]>([]);
   const [used, setUsed] = useState(0);

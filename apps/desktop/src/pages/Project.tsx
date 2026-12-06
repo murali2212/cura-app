@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, download, uploadFile, type DriveEntry, type Render, type Session } from '../api';
 import { ago, bytes, coverArt, duration, rupees, when } from '../format';
-import { Block, Icon, PBar, ProjectCard, Strong, Table, Tiles, useCura } from '../ui';
+import { Block, Glass, Icon, Media, PBar, ProjectCard, Strong, Table, Tiles, useCura } from '../ui';
 import { RenderRow, RENDER_COLS, RENDER_HEAD } from './Renders';
 
-const TABS = ['Overview', 'Files', 'Setup', 'Versions', 'Renders', 'Activity'] as const;
+const TABS = ['Overview', 'Files', 'Setup', 'Versions', 'Renders', 'People & activity'] as const;
 type Tab = typeof TABS[number];
 
 export default function ProjectPage() {
@@ -62,6 +62,7 @@ export default function ProjectPage() {
       <Block span={8} title="Latest render" link="Render queue ›" onLink={() => go('renders')}>
         {renders[0] ? (
           <div style={{ position: 'relative', height: 270, borderRadius: 8, overflow: 'hidden', background: coverArt(p.cover ?? 0) }}>
+            <Media p={p} cover={false} />
             <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(180deg, rgba(0,0,0,0) 45%, rgba(0,0,0,.85))' }} />
             <span className={`chip ${renders[0].state === 'rendering' ? 'live' : renders[0].state === 'done' ? 'ok' : renders[0].state === 'failed' ? 'bad' : 'grey'}`} style={{ position: 'absolute', left: 16, top: 16 }}>{renders[0].state} · {Math.round((renders[0].done / renders[0].frames) * 100)}%</span>
             <div style={{ position: 'absolute', left: 18, right: 18, bottom: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -74,7 +75,7 @@ export default function ProjectPage() {
       <Block span={4} title="This project">
         <Tiles items={[{ l: 'Total time', v: duration(p.minutesUsed) }, { l: 'Total spent', v: rupees(p.spent, false) }, { l: 'Renders', v: String(renders.length) }, { l: 'Versions', v: String(p.versions.length) }]} />
       </Block>
-      <Block span={7} title="Recent sessions" link="See all ›" onLink={() => setTab('Activity')}>
+      <Block span={7} title="Recent sessions" link="See all ›" onLink={() => setTab('People & activity')}>
         <Table cols="120px minmax(0, 1fr) 90px" empty="No sessions yet." rows={sessions.slice(0, 4).map((s) => ({ key: s.id, cells: [<span className="dim">{when(s.startedAt)}</span>, `${apps.find((a) => a.id === s.appId)?.name} · ${s.billedMinutes} min${s.stopReason && s.stopReason !== 'Stopped by you' ? ' · ' + s.stopReason : ''}`, <span className="dim end">{rupees(s.cost)}</span>] }))} />
       </Block>
       <Block span={5} title="Storage on D:" note={bytes(p.sizeBytes) + ' total'}>
@@ -87,7 +88,7 @@ export default function ProjectPage() {
     Setup: <>
       <Block span={7} title="App and machine">
         <Table cols="minmax(0, 1fr) 230px" rows={[
-          ['Opens with', `${app?.name} ${app?.version}`], ['GPU', 'RTX 4090 · 24 GB (simulated)'], ['Region', 'Mumbai']
+          ['Opens with', `${app?.name} ${app?.version}`], ['GPU', 'NVIDIA L4 · 24 GB (simulated)'], ['Region', 'Mumbai']
         ].map(([a, b]) => ({ key: a, cells: [a, <span className="dim end">{b}</span>] }))} />
       </Block>
       <Block span={5} title="Spending limit">
@@ -103,16 +104,27 @@ export default function ProjectPage() {
     Renders: <Block title="Renders of this project" action={p.appId === 'blender' && <button className="btn sm primary" onClick={() => open({ kind: 'newRender', projectId: p.id })}>New render</button>}>
       <Table cols={RENDER_COLS} head={RENDER_HEAD} empty="No renders yet." rows={renders.map((r) => RenderRow(r, load))} />
     </Block>,
-    Activity: <Block title="Sessions">
+    'People & activity': <>
+      <Block span={5} title="People" note="Sharing comes with real accounts">
+        <Table cols="minmax(0, 1fr) 100px" empty="Only you." rows={(p.people ?? []).map((u) => ({ key: u.email, cells: [<Strong t={u.name} sub={u.email} />, <span className="chip grey end">{u.role}</span>] }))} />
+      </Block>
+      <Block span={7} title="Activity">
+        <Table cols="140px minmax(0, 1fr)" empty="No activity yet." rows={[
+          ...p.versions.map((v) => ({ at: v.at, key: 'v' + v.id, t: `Saved version ${v.id} · ${v.note}` })),
+          ...renders.map((r) => ({ at: r.createdAt, key: 'r' + r.id, t: `Render ${r.name} · ${r.state}` })),
+          ...sessions.map((x) => ({ at: x.startedAt, key: 's' + x.id, t: `${apps.find((a) => a.id === x.appId)?.name} session · ${x.billedMinutes} min` }))
+        ].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 12).map((x) => ({ key: x.key, cells: [<span className="dim">{when(x.at)}</span>, <span className="wrap">{x.t}</span>] }))} />
+      </Block>
+      <Block title="Sessions">
       <Table cols="140px minmax(0, 1fr) 90px" empty="No sessions yet." rows={sessions.map((s) => ({ key: s.id, cells: [<span className="dim">{when(s.startedAt)}</span>, <span className="wrap">{`${apps.find((a) => a.id === s.appId)?.name} · ${s.billedMinutes} min · ${s.state === 'stopped' ? s.stopReason : 'running'}`}</span>, <span className="dim end">{rupees(s.cost)}</span>] }))} />
-    </Block>
+    </Block></>
   };
 
   const counts: Partial<Record<Tab, number>> = { Files: files.length, Versions: p.versions.length, Renders: renders.length };
   return (
     <>
       <section className="hero" aria-label="Project cover" style={{ height: 660 }}>
-        <div className="art" style={{ background: coverArt(p.cover) }} />
+        <div className="slide on motion-ok"><Media p={p} /></div>
         <div className="shade-l" /><div className="shade-b" />
         <div className="text" style={{ bottom: 124, width: 700 }}>
           <span className="kicker">Projects / {short}</span>
@@ -120,11 +132,14 @@ export default function ProjectPage() {
           <div className="facts"><span className="tag">{app?.name} {app?.version}</span><span>{bytes(p.sizeBytes)}</span><span>·</span><span>Opened {ago(p.openedAt)}</span>{app?.ratePerHour && <><span>·</span><span>₹{app.ratePerHour / 100}/h</span></>}<span>·</span><span>{p.files} files</span></div>
           {p.description && <p>{p.description}</p>}
           <div className="actions">
-            <button className="btn primary big" onClick={() => launch(p.appId, p.id)} disabled={!!status?.session}>{Icon.play}Open in {short}</button>
-            <button className="btn big secondary" onClick={() => open({ kind: 'cover', projectId: p.id })}>{p.cover == null ? '+ Add cover' : 'Change cover'}</button>
-            {p.appId === 'blender' && <button aria-label="New render" title="New render" className="round" onClick={() => open({ kind: 'newRender', projectId: p.id })}>{Icon.queue}</button>}
+            {status?.session?.projectId === p.id
+              ? <Glass big primary icon={Icon.window} onClick={() => launch(p.appId, p.id)}>Show {short} window</Glass>
+              : <Glass big primary icon={Icon.play} onClick={() => launch(p.appId, p.id)}>Open in {short}</Glass>}
+            <Glass big icon={Icon.image} onClick={() => open({ kind: 'cover', projectId: p.id })}>{p.cover == null ? 'Add cover' : 'Change cover'}</Glass>
+            <Glass big icon={Icon.info} onClick={() => document.getElementById('project-tabs')?.scrollIntoView({ behavior: 'smooth' })}>Details</Glass>
+            {p.appId === 'blender' && <button aria-label="New render" title="New render" className="round glassy" onClick={() => open({ kind: 'newRender', projectId: p.id })}>{Icon.queue}</button>}
             <span style={{ position: 'relative' }}>
-              <button aria-label="More actions" aria-expanded={menu} title="Rename, delete" className="round" onClick={() => setMenu(!menu)}>{Icon.more}</button>
+              <button aria-label="More actions" aria-expanded={menu} title="Rename, delete" className="round glassy" onClick={() => setMenu(!menu)}>{Icon.more}</button>
               {menu && <span style={{ position: 'absolute', top: 58, left: 0, zIndex: 9, display: 'flex', flexDirection: 'column', minWidth: 160, padding: 6, borderRadius: 8, background: '#1C1C1C', border: '1px solid rgba(255,255,255,.1)' }}>
                 <button className="btn xs" style={{ justifyContent: 'flex-start', background: 'transparent' }} onClick={() => { setMenu(false); rename(); }}>Rename</button>
                 <button className="btn xs" style={{ justifyContent: 'flex-start', background: 'transparent', color: '#F87171' }} onClick={() => { setMenu(false); del(); }}>Delete project</button>
@@ -143,7 +158,7 @@ export default function ProjectPage() {
           </div>
         </aside>
       </section>
-      <nav className="tabs" aria-label="Project sections" role="tablist">
+      <nav id="project-tabs" className="tabs" aria-label="Project sections" role="tablist">
         {TABS.map((t) => <button key={t} role="tab" aria-selected={tab === t} className="tab" onClick={() => setTab(t)}>{t}{counts[t] ? <span className="count">{counts[t]}</span> : null}</button>)}
       </nav>
       <div className="body" style={{ paddingTop: 28 }}>

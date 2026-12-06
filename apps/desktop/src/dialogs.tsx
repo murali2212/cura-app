@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, ApiError, type Project } from './api';
+import { api, ApiError, type Order, type Project, type Session } from './api';
 import { ARTS, rupees } from './format';
 import { Modal, useCura } from './ui';
 
@@ -11,16 +11,41 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
   const [amt, setAmt] = useState(1);
   const [method, setMethod] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [order, setOrder] = useState<Order | null>(null);
   const bal = status?.balance ?? 0;
-  const pay = async () => {
+  const start = async () => {
+    setBusy(true);
+    try { setOrder(await api<Order>('POST', '/payments/orders', { amount: AMOUNTS[amt], method: METHODS[method] })); }
+    catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
+  };
+  // Stand-in for the payment provider's page. The server only credits a verified, signed payment event.
+  const simulate = async (outcome: 'success' | 'fail') => {
+    if (!order) return;
     setBusy(true);
     try {
-      await api('POST', '/wallet/topup', { amount: AMOUNTS[amt], method: METHODS[method] });
+      const r = await api<{ order: Order }>('POST', `/payments/orders/${order.id}/simulate`, { outcome });
+      setOrder(r.order);
       await refresh();
-      toast(`${rupees(AMOUNTS[amt], false)} of test credits added.`);
-      onClose();
+      if (r.order.status === 'paid') toast(`${rupees(r.order.amount, false)} added (simulated payment).`);
     } catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
   };
+  if (order) return (
+    <Modal label="Payment" kicker="Wallet · payment" title={order.status === 'paid' ? 'Credits added' : order.status === 'failed' ? 'Payment failed' : `Pay ${rupees(order.amount, false)}`} onClose={onClose} narrow>
+      {order.status === 'created' && <>
+        <div className="callout"><span className="chip sim">Simulated</span>Real payments (Razorpay) aren’t connected yet. Choose what the payment page would return. Nothing is charged.</div>
+        <div className="mono muted" style={{ fontSize: 13 }}>Order {order.id} · {order.method}</div>
+        <div className="dialog-foot"><button className="btn glass" onClick={() => simulate('fail')} disabled={busy}>Simulate a failed payment</button><span className="spacer" /><button className="btn glass primary" onClick={() => simulate('success')} disabled={busy}>Simulate a successful payment</button></div>
+      </>}
+      {order.status === 'paid' && <>
+        <div className="callout"><span className="chip sim">Simulated</span>{rupees(order.amount, false)} of test credit was added after the server checked the payment signature.</div>
+        <div className="dialog-foot"><span className="muted">Balance: <strong style={{ color: 'var(--text)' }}>{rupees(bal)}</strong></span><span className="spacer" /><button className="btn glass primary" onClick={onClose}>Done</button></div>
+      </>}
+      {order.status === 'failed' && <>
+        <div className="callout err">The payment didn’t go through. No money was taken and no credits were added.</div>
+        <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Close</button><button className="btn glass primary" onClick={() => setOrder(null)}>Try again</button></div>
+      </>}
+    </Modal>
+  );
   return (
     <Modal label="Add credits" kicker="Wallet" title="Add credits" onClose={onClose}>
       <div className="amounts">
@@ -39,13 +64,49 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
           {METHODS.map((m, i) => <button key={m} className={`chip-btn${method === i ? ' on' : ''}`} onClick={() => setMethod(i)} aria-pressed={method === i}>{m}</button>)}
         </div>
       </div>
-      <div className="callout"><span className="chip sim">Simulated</span>Payments are not connected yet. Nothing will be charged; test credits are added so you can try the app.</div>
+      <div className="callout"><span className="chip sim">Simulated</span>Payments are not connected yet. Nothing will be charged.</div>
       <div className="dialog-foot">
-        <span className="muted" style={{ fontSize: 14 }}>New balance: <strong style={{ color: 'var(--text)' }}>{rupees(bal + AMOUNTS[amt])}</strong></span>
+        <span className="muted" style={{ fontSize: 14 }}>Balance after payment: <strong style={{ color: 'var(--text)' }}>{rupees(bal + AMOUNTS[amt])}</strong></span>
         <span className="spacer" />
-        <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn primary" onClick={pay} disabled={busy}>Add {rupees(AMOUNTS[amt], false)}</button>
+        <button className="btn glass" onClick={onClose}>Cancel</button>
+        <button className="btn glass primary" onClick={start} disabled={busy}>Continue to pay {rupees(AMOUNTS[amt], false)}</button>
       </div>
+    </Modal>
+  );
+}
+
+/** An app opens only with at least 15 minutes of credit. */
+export function LowCreditDialog({ appId, onClose }: { appId: string; onClose: () => void }) {
+  const { apps, status, open } = useCura();
+  const a = apps.find((x) => x.id === appId);
+  const need = Math.ceil(((a?.ratePerHour ?? 0) * 15) / 60);
+  return (
+    <Modal label="Not enough credit" kicker="Wallet" title="Not enough credit" onClose={onClose} narrow>
+      <p className="dlg-p">{a?.name} needs at least 15 minutes of credit to open: {rupees(need)} at ₹{(a?.ratePerHour ?? 0) / 100}/h. You have {rupees(status?.balance ?? 0)}.</p>
+      <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Not now</button><button className="btn glass primary" onClick={() => open({ kind: 'credits' })}>Add credits</button></div>
+    </Modal>
+  );
+}
+
+/** One app at a time. */
+export function SwapDialog({ from, to, onClose, onConfirm }: { from: string; to: string; onClose: () => void; onConfirm: () => void }) {
+  return (
+    <Modal label={`Stop ${from} and launch ${to}?`} kicker="One app at a time" title={`Stop ${from} and launch ${to}?`} onClose={onClose} narrow>
+      <p className="dlg-p">Only one app runs at a time. {from} will close; anything saved to Cloud Drive stays. Save your work in {from} first.</p>
+      <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Keep {from}</button><button className="btn glass primary" onClick={onConfirm}>Stop and launch {to}</button></div>
+    </Modal>
+  );
+}
+
+/** Shown once when a session stopped on its own (₹0, idle, limit, offline). */
+export function StoppedDialog({ session, onClose }: { session: Session; onClose: () => void }) {
+  const { open } = useCura();
+  const credit = /₹0/.test(session.stopReason ?? '');
+  return (
+    <Modal label="Session stopped" kicker="Session stopped" title={`${session.app ?? 'Your app'} stopped`} onClose={onClose} narrow>
+      <div className="callout warn"><strong>{session.stopReason}.</strong></div>
+      <p className="dlg-p">It ran {session.billedMinutes} min and cost {rupees(session.cost)}. Your files on Cloud Drive are saved.</p>
+      <div className="dialog-foot"><span className="spacer" />{credit && <button className="btn glass" onClick={() => open({ kind: 'credits' })}>Add credits</button>}<button className="btn glass primary" onClick={onClose}>OK</button></div>
     </Modal>
   );
 }
@@ -85,8 +146,8 @@ export function CoverDialog({ projectId, onClose }: { projectId: string; onClose
       <div className="dialog-foot">
         {p.cover != null && <button className="textlink red" onClick={() => save(null)}>Remove cover</button>}
         <span className="spacer" />
-        <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn primary" onClick={() => save(pick)}>Save cover</button>
+        <button className="btn glass" onClick={onClose}>Cancel</button>
+        <button className="btn glass primary" onClick={() => save(pick)}>Save cover</button>
       </div>
     </Modal>
   );
@@ -117,7 +178,7 @@ export function NewProjectDialog({ onClose }: { onClose: () => void }) {
       </div>
       <div className="field"><label htmlFor="pd">Description (optional)</label><textarea id="pd" className="input" value={desc} maxLength={400} onChange={(e) => setDesc(e.target.value)} /></div>
       {err && <div className="callout err">{err}</div>}
-      <div className="dialog-foot"><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={create} disabled={!name.trim()}>Create project</button></div>
+      <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Cancel</button><button className="btn glass primary" onClick={create} disabled={!name.trim()}>Create project</button></div>
     </Modal>
   );
 }
@@ -149,7 +210,7 @@ export function NewRenderDialog({ projectId, onClose }: { projectId?: string; on
         <div className="callout">Estimated cost: <strong>{rupees(frames * 120)}</strong> at ₹1.20 per frame (placeholder price).</div>
       </>}
       {err && <div className="callout err">{err}</div>}
-      <div className="dialog-foot"><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={create} disabled={!pid}>Queue render</button></div>
+      <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Cancel</button><button className="btn glass primary" onClick={create} disabled={!pid}>Queue render</button></div>
     </Modal>
   );
 }

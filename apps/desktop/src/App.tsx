@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError, getToken, setToken, type App as CloudApp, type Project, type Settings, type Status, type User } from './api';
-import { CoverDialog, CreditsDialog, NewProjectDialog, NewRenderDialog } from './dialogs';
+import { api, ApiError, desktop, getToken, setToken, type App as CloudApp, type Project, type Settings, type Status, type User } from './api';
+import { CoverDialog, CreditsDialog, LowCreditDialog, NewProjectDialog, NewRenderDialog, StoppedDialog, SwapDialog } from './dialogs';
 import { clock, rupees } from './format';
-import Apps from './pages/Apps';
 import Billing from './pages/Billing';
 import Drive from './pages/Drive';
 import Home from './pages/Home';
@@ -11,9 +10,16 @@ import ProjectPage from './pages/Project';
 import Projects from './pages/Projects';
 import Renders from './pages/Renders';
 import SettingsPage from './pages/Settings';
+import { AccountMenu, AlertBanner, NotificationsPanel, SearchOverlay } from './topbar';
 import { CuraCtx, Icon, type Cura, type Dialog, type Page } from './ui';
 
-const NAV: [string, Page][] = [['Home', 'home'], ['Apps', 'apps'], ['Projects', 'projects'], ['Cloud Drive', 'drive'], ['Renders', 'renders']];
+// Apps live on Home ("Your apps"), so there is no separate Apps tab.
+const NAV: [string, Page][] = [['Home', 'home'], ['Projects', 'projects'], ['Cloud Drive', 'drive'], ['Renders', 'renders']];
+const MIN_LAUNCH_MINUTES = 15;
+
+/** Seconds since the person last touched this window. Used only outside Electron. */
+let lastInput = Date.now();
+for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel']) window.addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true });
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -25,25 +31,38 @@ export default function App() {
   const [page, setPage] = useState<Page>('home');
   const [sel, setSel] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [panel, setPanel] = useState<null | 'bell' | 'account'>(null);
   const [toastMsg, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
   const [, tick] = useState(0);
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const f = () => setScrolled(window.scrollY > 40);
+    window.addEventListener('scroll', f, { passive: true });
+    return () => window.removeEventListener('scroll', f);
+  }, []);
   const lastStopRef = useRef<string | null>(null);
+  const toastTimer = useRef<number>();
 
   const toast = useCallback((msg: string, err?: boolean) => {
     setToast({ msg, err });
-    window.clearTimeout((toast as unknown as { t?: number }).t);
-    (toast as unknown as { t?: number }).t = window.setTimeout(() => setToast(null), 5000);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 5000);
   }, []);
 
   const refresh = useCallback(async () => {
     const [st, ps] = await Promise.all([api<Status>('GET', '/status'), api<Project[]>('GET', '/projects')]);
     setStatus(st);
     setProjects(ps);
-    // Tell the person once when a session stopped on its own.
+    // Explain once, in a dialog, when a session stopped on its own.
     const ls = st.lastStopped;
-    if (ls && lastStopRef.current !== null && lastStopRef.current !== ls.id && ls.stopReason && ls.stopReason !== 'Stopped by you') toast(`Session stopped: ${ls.stopReason}. Your work on Cloud Drive is saved.`);
+    if (ls && lastStopRef.current !== null && lastStopRef.current !== ls.id && ls.stopReason && ls.stopReason !== 'Stopped by you') setDialog({ kind: 'stopped', session: ls });
     lastStopRef.current = ls?.id ?? '';
-  }, [toast]);
+    // Heartbeat: tells the server Cura is still connected and how long the person has been idle.
+    if (st.session && st.session.state !== 'stopped') {
+      const idle = desktop ? await desktop.idleSeconds().catch(() => 0) : Math.floor((Date.now() - lastInput) / 1000);
+      api('POST', `/sessions/${st.session.id}/heartbeat`, { idleSeconds: idle }).catch(() => {});
+    }
+  }, []);
 
   // Sign-in restore
   useEffect(() => {
@@ -69,54 +88,109 @@ export default function App() {
     return () => { window.clearInterval(a); window.clearInterval(b); };
   }, [user, refresh]);
 
-  const ctx: Cura | null = useMemo(() => user && ({
-    user, settings, status, apps, projects, page, sel,
-    go: (p, s) => { setPage(p); setSel(s ?? null); setDialog(null); window.scrollTo(0, 0); },
-    open: setDialog,
-    async launch(appId, projectId = null) {
-      try {
-        await api('POST', '/sessions', { appId, projectId });
-        toast(`${apps.find((a) => a.id === appId)?.name} is starting on a cloud GPU. It opens in its own window.`);
-        await refresh();
-      } catch (e) {
-        const err = e as ApiError;
-        toast(err.message, true);
-        if (err.code === 'low_credit') setDialog({ kind: 'credits' });
-      }
-    },
-    async stop() {
-      if (!status?.session) return;
-      await api('POST', `/sessions/${status.session.id}/stop`).catch((e) => toast(e.message, true));
+  // Search: Ctrl+K or / (when not typing).
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target as HTMLElement).tagName);
+      if ((e.key === 'k' && (e.ctrlKey || e.metaKey)) || (e.key === '/' && !typing)) { e.preventDefault(); setPanel(null); setDialog({ kind: 'search' }); }
+    };
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, []);
+
+  // Keep the tray (and the optional overlay) in step with the running session.
+  const s = status?.session;
+  useEffect(() => {
+    desktop?.sessionUpdate(s ? { app: s.app ?? s.appId, project: s.project ?? null, startedAt: s.startedAt, cost: s.cost, ratePerHour: s.ratePerHour } : null);
+  }, [s?.id, s?.cost, s?.state]);
+  useEffect(() => { desktop?.setOverlay(!!settings.overlay); }, [settings.overlay]);
+  useEffect(() => { if (settings.boot !== undefined) desktop?.setStartWithWindows(!!settings.boot); }, [settings.boot]);
+
+  const start = useCallback(async (appId: string, projectId: string | null) => {
+    try {
+      await api('POST', '/sessions', { appId, projectId });
+      toast(`${apps.find((a) => a.id === appId)?.name ?? appId} is starting on a cloud GPU. It opens in its own window.`);
       await refresh();
-    },
-    refresh, toast, setSettings,
-    signOut: () => { api('POST', '/auth/logout').catch(() => {}); setToken(null); setUser(null); setPage('home'); }
-  }), [user, settings, status, apps, projects, page, sel, refresh, toast]);
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.code === 'low_credit') setDialog({ kind: 'lowCredit', appId });
+      else toast(err.message, true);
+    }
+  }, [apps, refresh, toast]);
+
+  const ctx: Cura | null = useMemo(() => {
+    if (!user) return null;
+    const appName = (id: string) => apps.find((a) => a.id === id)?.name ?? id;
+    const c: Cura = {
+      user, settings, status, apps, projects, page, sel,
+      go: (p, s2) => { setPage(p); setSel(s2 ?? null); setDialog(null); setPanel(null); window.scrollTo(0, 0); },
+      open: setDialog,
+      async launch(appId, projectId = null) {
+        const a = apps.find((x) => x.id === appId);
+        const cur = status?.session;
+        if (cur) {
+          if (cur.appId === appId && (projectId === null || cur.projectId === projectId)) return c.showWindow();
+          return setDialog({ kind: 'swap', appId, projectId }); // one app at a time
+        }
+        if (a?.ratePerHour && (status?.balance ?? 0) < (a.ratePerHour * MIN_LAUNCH_MINUTES) / 60) return setDialog({ kind: 'lowCredit', appId });
+        await start(appId, projectId);
+      },
+      async stop() {
+        if (!status?.session) return;
+        await api('POST', `/sessions/${status.session.id}/stop`).catch((e) => toast(e.message, true));
+        await refresh();
+      },
+      showWindow: () => toast(`The ${status?.session?.app ?? 'app'} window comes to the front here once real cloud GPUs are connected. This session is simulated.`),
+      notifyMe: (appId) => {
+        const k = 'cura.notify.' + appId;
+        localStorage.setItem(k, '1');
+        toast(`We’ll tell you here when ${appName(appId)} is available.`);
+      },
+      refresh, toast, setSettings,
+      signOut: () => { api('POST', '/auth/logout').catch(() => {}); setToken(null); setUser(null); setPage('home'); setPanel(null); }
+    };
+    return c;
+  }, [user, settings, status, apps, projects, page, sel, refresh, toast, start]);
+
+  // Tray menu "Stop session".
+  const stopRef = useRef(ctx?.stop);
+  stopRef.current = ctx?.stop;
+  useEffect(() => desktop?.onStopRequest(() => stopRef.current?.()), []);
 
   if (booting) return null;
-  if (!user || !ctx) return <Onboarding onSignedIn={(u, s) => { setUser(u); setSettings(s); setPage('home'); }} />;
+  if (!user || !ctx) return <Onboarding onSignedIn={(u, st) => { setUser(u); setSettings(st); setPage('home'); }} />;
 
   const heroPage = page === 'home' || page === 'project';
   const curNav = page === 'project' ? 'projects' : page;
-  const s = status?.session;
+  const rateOf = (appId?: string) => apps.find((a) => a.id === appId)?.ratePerHour ?? 0;
+  const lowLeft = s && status ? Math.floor(status.balance / (s.ratePerHour / 60)) : null;
 
   return (
     <CuraCtx.Provider value={ctx}>
       <div className="app">
-        <header className={`nav${heroPage ? ' over' : ''}`}>
+        <header className={`nav${heroPage && !scrolled ? ' over' : ''}`}>
           <button aria-label="Cura home" className="logo" onClick={() => ctx.go('home')}>cura<i /></button>
           <nav aria-label="Main">
             {NAV.map(([label, p]) => <button key={p} className="nav-link" aria-current={curNav === p ? 'page' : undefined} onClick={() => ctx.go(p)}>{label}</button>)}
           </nav>
           <span className="spacer" />
-          <button aria-label="Search (coming soon)" title="Search (coming soon)" className="icon-btn">{Icon.search}</button>
+          <button aria-label="Search (Ctrl+K)" title="Search (Ctrl+K)" className="icon-btn" onClick={() => { setPanel(null); setDialog({ kind: 'search' }); }}>{Icon.search}</button>
           <button className={`pill${page === 'billing' ? ' on' : status?.lowCredit ? ' low' : ''}`} onClick={() => ctx.go('billing')} aria-label={`Credits ${rupees(status?.balance ?? 0)}, open billing`}>{rupees(status?.balance ?? 0)}</button>
-          <button aria-label="Notifications (coming soon)" title="Notifications (coming soon)" className="icon-btn">{Icon.bell}</button>
-          <button aria-label="Settings" className={`avatar${page === 'settings' ? ' on' : ''}`} onClick={() => ctx.go('settings')}>{user.name.slice(0, 1).toUpperCase()}</button>
+          <span className="pop-anchor">
+            <button aria-label={`Notifications${status?.unread ? `, ${status.unread} unread` : ''}`} aria-expanded={panel === 'bell'} className="icon-btn" onClick={() => setPanel(panel === 'bell' ? null : 'bell')}>
+              {Icon.bell}{!!status?.unread && <span className="badge-dot" aria-hidden="true">{status.unread > 9 ? '9+' : status.unread}</span>}
+            </button>
+            {panel === 'bell' && <NotificationsPanel onClose={() => setPanel(null)} />}
+          </span>
+          <span className="pop-anchor">
+            <button aria-label="Account menu" aria-expanded={panel === 'account'} className={`avatar${page === 'settings' || page === 'billing' ? ' on' : ''}`} onClick={() => setPanel(panel === 'account' ? null : 'account')}>{user.name.slice(0, 1).toUpperCase()}</button>
+            {panel === 'account' && <AccountMenu onClose={() => setPanel(null)} />}
+          </span>
         </header>
 
+        <AlertBanner />
+
         {page === 'home' && <Home />}
-        {page === 'apps' && <Apps />}
         {page === 'projects' && <Projects />}
         {page === 'project' && <ProjectPage />}
         {page === 'drive' && <Drive />}
@@ -125,13 +199,15 @@ export default function App() {
         {page === 'settings' && <SettingsPage />}
 
         {s && (
-          <div className="runbar" role="status">
+          <div className={`runbar${lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES ? ' warn' : ''}`} role="status">
             <span className="dot-live" />
             <span style={{ fontSize: 14, fontWeight: 600 }}>{s.app}{s.project ? ' · ' + s.project : ''}{s.state === 'starting' ? ' · starting…' : ''}</span>
-            <span className="mono muted" style={{ fontSize: 12.5 }}>{clock(s.startedAt)} · {rupees(s.cost)} · ₹{s.ratePerHour / 100}/h{status?.lowCredit ? ' · low credit' : ''}</span>
+            <span className="mono muted" style={{ fontSize: 12.5 }}>{clock(s.startedAt)} · {rupees(s.cost)} · ₹{s.ratePerHour / 100}/h</span>
+            {lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES && <span className="runbar-warn">About {lowLeft} min of credit left. The session stops at ₹0; your work is saved.</span>}
             <span className="spacer" />
-            <button className="btn primary" onClick={() => toast('The cloud app window opens on your desktop once real GPUs are connected. Right now the machine is simulated.')}>Show window</button>
-            <button className="btn" onClick={ctx.stop}>Stop</button>
+            {lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES && <button className="btn glass primary sm" onClick={() => setDialog({ kind: 'credits' })}>Add credits</button>}
+            <button className="btn glass sm" onClick={ctx.showWindow}>{Icon.window}Show window</button>
+            <button className="btn glass sm" onClick={ctx.stop}>{Icon.stop}Stop</button>
           </div>
         )}
 
@@ -139,6 +215,20 @@ export default function App() {
         {dialog?.kind === 'cover' && <CoverDialog projectId={dialog.projectId} onClose={() => setDialog(null)} />}
         {dialog?.kind === 'newProject' && <NewProjectDialog onClose={() => setDialog(null)} />}
         {dialog?.kind === 'newRender' && <NewRenderDialog projectId={dialog.projectId} onClose={() => setDialog(null)} />}
+        {dialog?.kind === 'lowCredit' && <LowCreditDialog appId={dialog.appId} onClose={() => setDialog(null)} />}
+        {dialog?.kind === 'swap' && s && <SwapDialog from={s.app ?? s.appId} to={apps.find((a) => a.id === dialog.appId)?.name ?? dialog.appId}
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            const d = dialog;
+            setDialog(null);
+            await api('POST', `/sessions/${s.id}/stop`).catch(() => {});
+            lastStopRef.current = s.id; // stopped by the person: no "stopped" dialog
+            const bal = (await api<Status>('GET', '/status')).balance;
+            if (bal < (rateOf(d.appId) * MIN_LAUNCH_MINUTES) / 60) { await refresh(); return setDialog({ kind: 'lowCredit', appId: d.appId }); }
+            await start(d.appId, d.projectId);
+          }} />}
+        {dialog?.kind === 'stopped' && <StoppedDialog session={dialog.session} onClose={() => setDialog(null)} />}
+        {dialog?.kind === 'search' && <SearchOverlay onClose={() => setDialog(null)} />}
         {toastMsg && <div className={`toast${toastMsg.err ? ' err' : ''}`} role="alert">{toastMsg.msg}</div>}
       </div>
     </CuraCtx.Provider>

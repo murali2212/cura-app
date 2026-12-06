@@ -2,7 +2,7 @@
 
 Desktop app for renting cloud Windows GPU machines in India: open Blender or DaVinci Resolve on a cloud GPU, keep files on Cloud Drive, run renders, pay per minute from a prepaid ₹ wallet.
 
-**Status:** UI rebuilt from the "Cura — Desktop App UI" design (red + black). The cloud is **mocked**: GPU machines and renders are simulated, payments add test credits, and Cloud Drive stores files on your own disk (or AWS S3 if you set it up). Nothing costs money yet.
+**Status:** UI rebuilt from the "Cura — Desktop App UI" design (red + black), with the changes agreed later: video previews, a Home carousel, glass buttons, search, notifications and no separate Apps tab. The cloud is **mocked**: GPU machines and renders are simulated, payments are simulated (you pick success or failure), sign-in codes are written to a local outbox, and Cloud Drive stores files on your own disk (or AWS S3 if you set it up). Nothing costs money yet. See [docs/CONNECT_PROVIDERS.md](docs/CONNECT_PROVIDERS.md).
 
 ## Run it
 
@@ -15,7 +15,9 @@ npm install
 npm run dev
 ```
 
-Then open http://localhost:5173. Create an account (you must be 18+), add test credits, create a project and press **Open in Blender**.
+Then open http://localhost:5173. Create an account (you must be 18+). New accounts get six sample projects (Ravel Apartment, Lantern Short, Tidepool Spin…) with preview videos and ₹1,240.50 of test credit; untick that at sign-up, or remove them later in **Settings › Account**. Sign in again later with a one-time email code: while email is mocked the code is shown on screen and written to `services/api/data/outbox.log`.
+
+Search with **Ctrl+K** or **/**.
 
 As a desktop window (Electron, with tray icon):
 
@@ -37,12 +39,17 @@ To make the simulated clock fast (1 second = 1 billed minute): `SIM_SPEED=60 npm
 
 ```
 apps/desktop/        Electron + React UI (Vite)
-  electron/          Window, tray, single instance
-  src/pages/         Home, Apps, Projects, Project, Cloud Drive, Renders, Billing, Settings, Sign-up
+  electron/          Window, tray (session time, cost, Stop), start with Windows, idle time, optional overlay
+  public/previews/   Project preview videos and stills
+  src/pages/         Home, Projects, Project, Cloud Drive, Renders, Billing, Settings, Sign-up
 services/api/        Local control plane (Node + Express)
   src/engine.ts      Sessions, per-minute billing, auto-stop, render queue
-  src/privacy.ts     DPDP notice, purposes, age check
-  src/providers/     GPU provider (mock) and storage (local disk / S3)
+  src/privacy.ts     DPDP notice (English + Hindi), purposes, age check
+  src/erase.ts       Account erasure and the 3-year inactivity sweep
+  src/seed.ts        Sample projects
+  src/providers/     GPU (mock), storage (local disk / S3), payments (mock), email (outbox)
+  scripts/           Operator scripts: breach notice, complaint replies
+docs/                How to connect real providers
 brand.json           Company name, grievance officer, notice version (fill before launch)
 .env.example         Settings; copy to .env. Never commit .env
 ```
@@ -51,16 +58,20 @@ Local data (accounts, wallet, files) lives in `services/api/data/`, which is git
 
 ## Rules the app enforces
 
-- Opening an app needs at least 15 minutes of credit. One app at a time.
-- Billing is per minute. Sessions stop at ₹0 and at the project's monthly spending limit.
+- Opening an app needs at least 15 minutes of credit, otherwise a "Not enough credit" dialog. One app at a time: launching another asks "Stop X and launch Y?".
+- Billing is per minute. Sessions stop at ₹0, after 20 minutes idle, at the project's monthly spending limit, and after 5 minutes without a heartbeat (offline). A dialog says why and what it cost. A warning shows when 15 minutes of credit are left.
+- Cura lives in the system tray; closing the window keeps sessions running. The floating overlay is off by default.
 - Renders queue per user and bill per frame (₹1.20, placeholder price).
 
 ## Privacy (DPDP Act 2023)
 
 - Sign-up blocks under-18s (no parental-consent flow). Date of birth is checked, never stored.
 - Itemised privacy notice; separate consent per purpose, recorded with time and notice version. Optional consents can be withdrawn in **Settings › Privacy & data**.
-- Data rights: download my data, correct name/email, nominate someone, raise a grievance, delete account (files and projects erased; tax and consent records kept with the person removed).
-- Before launch: fill `brand.json`, have a lawyer review `services/api/src/privacy.ts`, and add real sign-in (email OTP).
+- Notice in English and Hindi (the Hindi text needs a check by a native speaker and the lawyer).
+- Data rights: download my data (with a plain summary), correct name, change email only with a code sent to the new address, nominate someone, raise a complaint (ticket number, reply due in 30 days, tracked in Settings), delete account (files and projects erased; tax and consent records kept with the person removed).
+- Accounts unused for 3 years get a 48-hour warning, then are erased.
+- Breach notices reach users in the app and by email; `npm run breach` also drafts the 72-hour report for the Data Protection Board.
+- Before launch: fill `brand.json`, and have a lawyer review `services/api/src/privacy.ts`.
 
 ## Cloud storage on AWS (optional)
 
@@ -68,8 +79,4 @@ Set in `.env`: `STORAGE=s3`, `S3_BUCKET=<your bucket>`, `AWS_REGION=ap-south-1`,
 
 ## Next steps
 
-1. Real GPU provider adapter (IBEE Windows L4, AWS Mumbai g4dn fallback) behind `GpuProvider`.
-2. Stream client so cloud apps open as native windows.
-3. Cloud Drive as a real drive letter (WinFsp + rclone).
-4. Real auth and database (e.g. Supabase), then Razorpay for UPI top-ups.
-5. Signed Windows installer.
+See [docs/CONNECT_PROVIDERS.md](docs/CONNECT_PROVIDERS.md): real GPU adapter (IBEE L4), stream client, drive letter (WinFsp), hosted database and sign-in, Razorpay, Amazon SES, signed installer.

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, ApiError, download, setToken } from '../api';
+import { api, ApiError, desktop, download, setToken, type User } from '../api';
 import { when } from '../format';
 import { NoticeDialog, useNotice } from '../privacy';
 import { Block, Strong, Switch, Table, useCura } from '../ui';
@@ -11,10 +11,13 @@ type Section = typeof SECTIONS[number];
 interface ConsentView { id: string; title: string; detail: string; required: boolean; granted: boolean; at: string | null }
 
 export default function SettingsPage() {
-  const { user, settings, setSettings, toast, signOut, refresh } = useCura();
-  const [sec, setSec] = useState<Section>('General');
+  const { user, settings, setSettings, toast, signOut, refresh, sel } = useCura();
+  const [sec, setSec] = useState<Section>((SECTIONS as readonly string[]).includes(sel ?? '') ? (sel as Section) : 'General');
+  useEffect(() => { if ((SECTIONS as readonly string[]).includes(sel ?? '')) setSec(sel as Section); }, [sel]);
+  const [lang, setLang] = useState(user.lang ?? 'en');
   const set = async (k: string, v: boolean | string | number) => {
     setSettings({ ...settings, [k]: v });
+    if (k === 'boot') desktop?.setStartWithWindows(!!v);
     try { setSettings(await api('PATCH', '/settings', { [k]: v })); } catch (e) { toast((e as ApiError).message, true); }
   };
   type Row = { key: string; cells: ReactNode[]; onClick?: () => void };
@@ -24,9 +27,9 @@ export default function SettingsPage() {
   const always = <span className="chip grey">Always on</span>;
 
   const S: Partial<Record<Section, Row[]>> = {
-    'General': [row('Language', '', val('English')), row('Appearance', '', val('Dark')), sw('intro', 'Opening animation', 'Plays when you open Cura yourself'), sw('sound', 'Opening sound', 'Never plays when Cura starts with Windows')],
-    'Startup & tray': [sw('boot', 'Start Cura with Windows', 'Starts quietly in the system tray'), sw('minToTray', 'Closing the window keeps Cura in the tray', 'Sessions and renders keep running'), sw('overlay', 'Floating overlay during sessions', 'Small always-on-top timer and cost. Off by default')],
-    'Sessions & auto-stop': [row('Stop at ₹0', 'Can’t be turned off', always), sw('idleStop', 'Stop after 20 min idle', 'You get a warning 2 minutes before'), row('Project spending limits', 'Set per project, in the project’s Setup tab', val('Per project')), row('Stop when offline', 'After 5 minutes without a connection', always), sw('warnLowCredit', 'Warn when 15 min of credit is left')],
+    'General': [row('Language', 'Privacy notice and emails. The app itself is in English for now.', <select aria-label="Language" className="input sm-input" value={lang} onChange={(e) => { const l = e.target.value as 'en' | 'hi'; setLang(l); api('PATCH', '/me', { lang: l }).catch((er) => toast(er.message, true)); }}><option value="en">English</option><option value="hi">हिन्दी (Hindi)</option></select>), row('Appearance', '', val('Dark')), sw('intro', 'Opening animation', 'Plays when you open Cura yourself'), sw('sound', 'Opening sound', 'Never plays when Cura starts with Windows')],
+    'Startup & tray': [sw('boot', 'Start Cura with Windows', desktop ? 'Starts quietly in the system tray' : 'Works in the desktop app'), sw('minToTray', 'Closing the window keeps Cura in the tray', 'Sessions and renders keep running'), sw('overlay', 'Floating overlay during sessions', desktop ? 'Small always-on-top timer and cost. Off by default' : 'Works in the desktop app. Off by default')],
+    'Sessions & auto-stop': [row('Stop at ₹0', 'Can’t be turned off', always), sw('idleStop', 'Stop after 20 min idle', 'Idle means no mouse or keyboard on your PC'), row('Project spending limits', 'Set per project, in the project’s Setup tab', val('Per project')), row('Stop when offline', 'After 5 minutes without a connection', always), sw('warnLowCredit', 'Warn when 15 min of credit is left')],
     'Stream quality': [row('Resolution', '', val(String(settings.resolution))), row('Frame rate', '', val(String(settings.fps))), row('Quality', 'Lowers itself on a slow connection', val(String(settings.quality))), row('Region', 'Closest data centre', val(String(settings.region)))],
     'Cloud Drive': [row('Drive letter', 'How Cloud Drive shows on your PC', val(String(settings.driveLetter))), sw('connectDrive', 'Connect drive when Cura starts'), sw('offlineCopies', 'Keep offline copies of open projects', 'Uses space on your PC')],
     'Notifications': [sw('nRender', 'Render finished'), sw('nAutoStop', 'Session stopped automatically'), sw('nLowCredit', 'Low credit')]
@@ -49,7 +52,8 @@ export default function SettingsPage() {
 
 function Privacy() {
   const { user, toast } = useCura();
-  const notice = useNotice();
+  const notice = useNotice(user.lang ?? 'en');
+  const [tickets, setTickets] = useState<{ id: string; ticket: string; subject: string; at: string; dueAt: string; status: 'open' | 'answered'; reply?: string }[]>([]);
   const [consents, setConsents] = useState<ConsentView[]>([]);
   const [history, setHistory] = useState<{ id: string; purpose: string; granted: boolean; at: string; via: string }[]>([]);
   const [showNotice, setShowNotice] = useState(false);
@@ -57,7 +61,8 @@ function Privacy() {
   const [griev, setGriev] = useState({ subject: '', body: '' });
 
   const load = () => api<{ current: ConsentView[]; history: typeof history }>('GET', '/privacy/consents').then((r) => { setConsents(r.current); setHistory(r.history); }).catch(() => {});
-  useEffect(() => { load(); }, []);
+  const loadTickets = () => api<typeof tickets>('GET', '/privacy/grievances').then(setTickets).catch(() => {});
+  useEffect(() => { load(); loadTickets(); }, []);
 
   const flip = async (c: ConsentView) => {
     if (c.required) return;
@@ -89,8 +94,11 @@ function Privacy() {
         <div className="field"><label htmlFor="gs">Subject</label><input id="gs" className="input" value={griev.subject} onChange={(e) => setGriev({ ...griev, subject: e.target.value })} /></div>
         <div className="field"><label htmlFor="gb">What happened</label><textarea id="gb" className="input" value={griev.body} onChange={(e) => setGriev({ ...griev, body: e.target.value })} /></div>
         <button className="btn" style={{ alignSelf: 'flex-start' }} disabled={!griev.subject || !griev.body}
-          onClick={() => api<{ message: string }>('POST', '/grievances', { email: user.email, ...griev }).then((r) => { toast(r.message); setGriev({ subject: '', body: '' }); }).catch((e) => toast(e.message, true))}>Send to Grievance Officer</button>
+          onClick={() => api<{ message: string }>('POST', '/grievances', { email: user.email, ...griev }).then((r) => { toast(r.message); setGriev({ subject: '', body: '' }); loadTickets(); }).catch((e) => toast(e.message, true))}>Send to Grievance Officer</button>
         {notice && <span className="note">{notice.grievanceOfficer.name} · {notice.grievanceOfficer.email}. If unresolved, you can complain to the Data Protection Board of India.</span>}
+      </Block>
+      <Block title="Your complaints" note="Tracked by ticket number">
+        <Table cols="110px minmax(0, 1fr) 140px 120px" head={['Ticket', 'Subject', 'Reply due', 'Status']} empty="No complaints raised." rows={tickets.map((t) => ({ key: t.id, cells: [<span className="mono">{t.ticket}</span>, <span className="wrap">{t.subject}{t.reply && <span className="sub">Reply: {t.reply}</span>}</span>, <span className="dim">{when(t.dueAt)}</span>, <span className={`chip ${t.status === 'answered' ? 'ok' : 'grey'}`}>{t.status === 'answered' ? 'Answered' : 'Open'}</span>] }))} />
       </Block>
       <Block title="Consent history">
         <Table cols="150px minmax(0, 1fr) 120px 100px" head={['When', 'Purpose', 'Choice', 'Where']} rows={history.map((h) => ({ key: h.id, cells: [<span className="dim">{when(h.at)}</span>, title(h.purpose), <span className={`chip ${h.granted ? 'ok' : 'grey'}`}>{h.granted ? 'Given' : 'Not given'}</span>, <span className="dim">{h.via}</span>] }))} />
@@ -101,13 +109,28 @@ function Privacy() {
 }
 
 function Account({ onSignOut, onChanged }: { onSignOut: () => void; onChanged: () => Promise<void> }) {
-  const { user, toast } = useCura();
+  const { user, toast, projects } = useCura();
   const [name, setName] = useState(user.name);
   const [email, setEmail] = useState(user.email);
+  const [sent, setSent] = useState<null | { devCode?: string }>(null);
+  const [code, setCode] = useState('');
   const [confirm, setConfirm] = useState('');
   const [del, setDel] = useState(false);
-  const save = async () => {
-    try { await api('PATCH', '/me', { name, email }); toast('Saved. Restart Cura to see your new name everywhere.'); await onChanged(); }
+  const hasSample = projects.some((p) => p.sample);
+  const saveName = async () => {
+    try { await api('PATCH', '/me', { name }); toast('Name saved. Restart Cura to see it everywhere.'); await onChanged(); }
+    catch (e) { toast((e as ApiError).message, true); }
+  };
+  const sendCode = async () => {
+    try { setSent(await api<{ devCode?: string }>('POST', '/me/email', { email })); }
+    catch (e) { toast((e as ApiError).message, true); }
+  };
+  const verify = async () => {
+    try { const r = await api<{ user: User }>('POST', '/me/email/verify', { email, code }); toast(`Email changed to ${r.user.email}. Restart Cura to see it everywhere.`); setSent(null); setCode(''); await onChanged(); }
+    catch (e) { toast((e as ApiError).message, true); }
+  };
+  const sample = async (what: 'add' | 'remove') => {
+    try { await api('POST', '/sample/' + what, {}); await onChanged(); toast(what === 'remove' ? 'Sample projects removed.' : 'Sample projects added back.'); }
     catch (e) { toast((e as ApiError).message, true); }
   };
   const erase = async () => {
@@ -117,9 +140,18 @@ function Account({ onSignOut, onChanged }: { onSignOut: () => void; onChanged: (
   return (
     <>
       <Block span={9} title="Account">
-        <div className="field"><label htmlFor="an">Name</label><input id="an" className="input" value={name} onChange={(e) => setName(e.target.value)} /></div>
-        <div className="field"><label htmlFor="ae">Email</label><input id="ae" className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></div>
-        <div style={{ display: 'flex', gap: 10 }}><button className="btn primary" onClick={save}>Save changes</button><span className="spacer" /><button className="btn" onClick={onSignOut}>Sign out</button></div>
+        <div className="field"><label htmlFor="an">Name</label><div style={{ display: 'flex', gap: 10 }}><input id="an" className="input" style={{ flex: 1 }} value={name} onChange={(e) => setName(e.target.value)} /><button className="btn glass primary" onClick={saveName} disabled={name.trim() === user.name}>Save name</button></div></div>
+        <div className="field"><label htmlFor="ae">Email</label><div style={{ display: 'flex', gap: 10 }}><input id="ae" className="input" style={{ flex: 1 }} type="email" value={email} readOnly={!!sent} onChange={(e) => setEmail(e.target.value)} /><button className="btn glass" onClick={sendCode} disabled={!!sent || email.trim().toLowerCase() === user.email}>Send code</button></div>
+          <span className="note">To change your email we send a code to the new address.</span></div>
+        {sent && <>
+          <div className="field"><label htmlFor="ac">Code sent to {email}</label><div style={{ display: 'flex', gap: 10 }}><input id="ac" className="input mono" style={{ flex: 1 }} maxLength={6} inputMode="numeric" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} /><button className="btn glass primary" onClick={verify} disabled={code.length !== 6}>Confirm new email</button><button className="btn glass" onClick={() => { setSent(null); setCode(''); setEmail(user.email); }}>Cancel</button></div></div>
+          {sent.devCode && <div className="callout"><span className="chip sim">Simulated</span>Email isn’t connected yet, so here is the code: <strong className="mono">{sent.devCode}</strong></div>}
+        </>}
+        <div style={{ display: 'flex', gap: 10 }}><span className="spacer" /><button className="btn glass" onClick={onSignOut}>Sign out</button></div>
+      </Block>
+      <Block span={9} title="Sample projects">
+        <ul className="bullets"><li>{hasSample ? 'The six example projects (Ravel Apartment, Lantern Short and others) are in your account. Removing them also removes their example files and renders.' : 'Add the six example projects back to look around. This never adds credit.'}</li></ul>
+        <button className="btn glass" style={{ alignSelf: 'flex-start' }} onClick={() => sample(hasSample ? 'remove' : 'add')}>{hasSample ? 'Remove sample projects' : 'Add sample projects'}</button>
       </Block>
       <Block span={12} title="Delete account">
         <ul className="bullets">
@@ -129,7 +161,7 @@ function Account({ onSignOut, onChanged }: { onSignOut: () => void; onChanged: (
         </ul>
         {!del ? <button className="btn danger" style={{ alignSelf: 'flex-start' }} onClick={() => setDel(true)}>Delete account…</button> : <>
           <div className="field"><label htmlFor="dc">Type <strong>{user.email}</strong> to confirm</label><input id="dc" className="input" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></div>
-          <div style={{ display: 'flex', gap: 10 }}><button className="btn" onClick={() => { setDel(false); setConfirm(''); }}>Cancel</button><button className="btn danger" disabled={confirm !== user.email} onClick={erase}>Delete my account and data</button></div>
+          <div style={{ display: 'flex', gap: 10 }}><button className="btn glass" onClick={() => { setDel(false); setConfirm(''); }}>Cancel</button><button className="btn danger" disabled={confirm !== user.email} onClick={erase}>Delete my account and data</button></div>
         </>}
       </Block>
     </>

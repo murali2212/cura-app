@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  html, body { margin: 0; background: transparent; font-family: 'Segoe UI', system-ui, sans-serif; color: #F5F5F5; -webkit-user-select: none; user-select: none; }
+  .o { -webkit-app-region: drag; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 16px; border-radius: 99px; background: rgba(14,14,14,.86); box-shadow: inset 0 1px 0 rgba(255,255,255,.35), inset 0 0 0 1px rgba(255,255,255,.14); font-size: 13px; }
+  .d { width: 8px; height: 8px; border-radius: 50%; background: #E3262F; }
+  .m { font-family: Consolas, 'JetBrains Mono', monospace; color: #D4D4D4; }
+</style></head>
+<body><div class="o" id="o"><span class="d"></span><strong id="a">Cura</strong><span class="m" id="t">00:00:00</span><span class="m" id="c">₹0.00</span></div>
+<script>
+  let s = null;
+  window.render = (x) => { s = x; tick(); };
+  function tick() {
+    if (!s) return;
+    const sec = Math.max(0, Math.floor((Date.now() - new Date(s.startedAt).getTime()) / 1000));
+    document.getElementById('a').textContent = s.app;
+    document.getElementById('t').textContent = [sec / 3600 | 0, (sec / 60 | 0) % 60, sec % 60].map((n) => String(n).padStart(2, '0')).join(':');
+    document.getElementById('c').textContent = '₹' + (s.cost / 100).toFixed(2);
+  }
+  setInterval(tick, 1000);
+</script></body></html>
