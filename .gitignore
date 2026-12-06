@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-electron/
+release/
+*.log
+.env
+.env.*
+!.env.example
+services/api/data/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+coverage/

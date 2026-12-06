@@ -1,0 +1,13 @@
+{
+  "product": "Cura",
+  "legalEntity": "[YOUR COMPANY NAME]",
+  "address": "[REGISTERED ADDRESS, INDIA]",
+  "supportEmail": "[support@yourdomain]",
+  "grievanceOfficer": {
+    "name": "[GRIEVANCE OFFICER NAME]",
+    "email": "[grievance@yourdomain]",
+    "responseDays": 30
+  },
+  "privacyNoticeVersion": "2026-12-06",
+  "minimumAge": 18
+}

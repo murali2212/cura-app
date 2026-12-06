@@ -1,0 +1,17 @@
+{
+  "name": "cura-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cura: cloud Windows GPU desktops for Blender and DaVinci Resolve",
+  "workspaces": ["services/api", "apps/desktop"],
+  "scripts": {
+    "dev": "concurrently -k -n api,ui -c red,white \"npm:dev -w services/api\" \"npm:dev -w apps/desktop\"",
+    "desktop": "concurrently -k -n api,app -c red,white \"npm:dev -w services/api\" \"npm:electron -w apps/desktop\"",
+    "test": "npm test -w services/api",
+    "typecheck": "npm run typecheck -w services/api && npm run typecheck -w apps/desktop",
+    "build": "npm run build -w apps/desktop"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

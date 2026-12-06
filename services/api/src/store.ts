@@ -1,0 +1,39 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { App, Db } from './types.ts';
+
+export const APPS: App[] = [
+  { id: 'blender', name: 'Blender', version: '4.2 LTS', versions: ['4.2 LTS', '4.1'], ratePerHour: 6000, status: 'available', art: 'radial-gradient(circle at 70% 30%,#D9D9D9,#3A3A3A 70%)' },
+  { id: 'resolve', name: 'DaVinci Resolve', version: '19', versions: ['19', '18.6'], ratePerHour: 7500, status: 'available', art: 'linear-gradient(140deg,#B3121B,#2A0406 60%,#0D0203)' },
+  { id: 'unreal', name: 'Unreal Engine', version: '5.4', versions: [], ratePerHour: null, status: 'coming_soon', art: 'linear-gradient(180deg,#3A3A3A,#121212)' },
+  { id: 'maya', name: 'Maya', version: '', versions: [], ratePerHour: null, status: 'planned', art: '#1C1C1C' },
+  { id: 'houdini', name: 'Houdini', version: '', versions: [], ratePerHour: null, status: 'planned', art: '#1C1C1C' },
+  { id: 'c4d', name: 'Cinema 4D', version: '', versions: [], ratePerHour: null, status: 'planned', art: '#1C1C1C' }
+];
+
+export const id = () => randomUUID();
+export const token = () => randomBytes(24).toString('hex');
+export const now = () => new Date().toISOString();
+
+export function emptyDb(): Db {
+  return { users: [], tokens: {}, consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [] };
+}
+
+/** A tiny JSON-file store. Good enough for a local mock; swap for Postgres later. */
+export class Store {
+  db: Db;
+  constructor(private file: string | null) {
+    this.db = emptyDb();
+    if (file && existsSync(file)) {
+      try { this.db = { ...emptyDb(), ...JSON.parse(readFileSync(file, 'utf8')) }; } catch { /* corrupt file: start fresh */ }
+    }
+  }
+  save() {
+    if (!this.file) return;
+    mkdirSync(dirname(this.file), { recursive: true });
+    const tmp = this.file + '.tmp';
+    writeFileSync(tmp, JSON.stringify(this.db, null, 2));
+    renameSync(tmp, this.file);
+  }
+}
