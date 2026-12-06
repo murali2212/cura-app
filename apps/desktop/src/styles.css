@@ -43,6 +43,13 @@ a:hover { color: var(--text); }
 .avatar { width: 38px; height: 38px; border-radius: 6px; border: 0; background: var(--red); color: #fff; font-weight: 800; }
 .avatar.on { background: var(--text); color: var(--bg); }
 
+/* desktop window: the top bar is the title bar. Drag it to move; buttons stay clickable.
+   Keep clear of the Windows minimise / maximise / close buttons on the right. */
+.drag-strip { position: fixed; left: 0; right: 0; top: 0; height: 32px; z-index: 7; -webkit-app-region: drag; }
+.nav { -webkit-app-region: drag; padding-right: calc(56px + 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)); }
+.nav button, .nav nav, .pop, .pop-anchor { -webkit-app-region: no-drag; }
+.backdrop, .toast { -webkit-app-region: no-drag; }
+
 /* buttons: clear glass. Glossy top highlight, soft bottom reflection, thin light rim. Primary = red text. */
 .btn { position: relative; isolation: isolate; display: inline-flex; align-items: center; justify-content: center; gap: 9px; height: 40px; padding: 0 18px; border: 0; border-radius: 99px; font-size: 14px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden;
   text-shadow: 0 1px 2px rgba(0,0,0,.45);
