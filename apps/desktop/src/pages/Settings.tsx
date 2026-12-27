@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { api, ApiError, desktop, download, setToken, type User } from '../api';
 import { when } from '../format';
 import { NoticeDialog, useNotice } from '../privacy';
+import { PolicyDisclosure } from '../PolicyDisclosure';
 import { Block, Strong, Switch, Table, useCura } from '../ui';
 import { PageHead } from './common';
 
@@ -73,6 +74,7 @@ function Privacy() {
 
   return (
     <>
+      <Block span={9} title="Service policies" note="Development demo"><p className="note">Read the current Terms of Service, privacy, acceptable-use, billing and other draft policies. Final policy approval is required before public launch.</p><PolicyDisclosure signedIn /></Block>
       <Block span={9} title="Your consents" action={notice && <button className="btn sm" onClick={() => setShowNotice(true)}>Read privacy notice</button>} note={notice ? `Notice v${notice.version}` : undefined}>
         <Table cols="minmax(0, 1fr) 220px" rows={consents.map((c) => ({
           key: c.id,
@@ -90,12 +92,12 @@ function Privacy() {
         <div className="field"><label htmlFor="nr">Relation</label><input id="nr" className="input" value={nominee.relation} onChange={(e) => setNominee({ ...nominee, relation: e.target.value })} /></div>
         <button className="btn" style={{ alignSelf: 'flex-start' }} onClick={() => api('POST', '/privacy/nominee', nominee).then(() => toast('Nominee saved.')).catch((e) => toast(e.message, true))}>Save nominee</button>
       </Block>
-      <Block span={4} title="Raise a grievance" note={notice ? `Reply within ${notice.grievanceOfficer.responseDays} days` : undefined}>
+      <Block span={4} title="Raise a grievance" note="Development ticket workflow">
         <div className="field"><label htmlFor="gs">Subject</label><input id="gs" className="input" value={griev.subject} onChange={(e) => setGriev({ ...griev, subject: e.target.value })} /></div>
         <div className="field"><label htmlFor="gb">What happened</label><textarea id="gb" className="input" value={griev.body} onChange={(e) => setGriev({ ...griev, body: e.target.value })} /></div>
         <button className="btn" style={{ alignSelf: 'flex-start' }} disabled={!griev.subject || !griev.body}
-          onClick={() => api<{ message: string }>('POST', '/grievances', { email: user.email, ...griev }).then((r) => { toast(r.message); setGriev({ subject: '', body: '' }); loadTickets(); }).catch((e) => toast(e.message, true))}>Send to Grievance Officer</button>
-        {notice && <span className="note">{notice.grievanceOfficer.name} · {notice.grievanceOfficer.email}. If unresolved, you can complain to the Data Protection Board of India.</span>}
+          onClick={() => api<{ message: string }>('POST', '/grievances', { email: user.email, ...griev }).then((r) => { toast(r.message); setGriev({ subject: '', body: '' }); loadTickets(); }).catch((e) => toast(e.message, true))}>Create demo grievance ticket</button>
+        {notice && <span className="note">The demo records a ticket; a real grievance contact and verified response process must be configured before public use.</span>}
       </Block>
       <Block title="Your complaints" note="Tracked by ticket number">
         <Table cols="110px minmax(0, 1fr) 140px 120px" head={['Ticket', 'Subject', 'Reply due', 'Status']} empty="No complaints raised." rows={tickets.map((t) => ({ key: t.id, cells: [<span className="mono">{t.ticket}</span>, <span className="wrap">{t.subject}{t.reply && <span className="sub">Reply: {t.reply}</span>}</span>, <span className="dim">{when(t.dueAt)}</span>, <span className={`chip ${t.status === 'answered' ? 'ok' : 'grey'}`}>{t.status === 'answered' ? 'Answered' : 'Open'}</span>] }))} />
@@ -156,8 +158,8 @@ function Account({ onSignOut, onChanged }: { onSignOut: () => void; onChanged: (
       <Block span={12} title="Delete account">
         <ul className="bullets">
           <li>Stops any running session and deletes your projects, renders, settings and every file on Cloud Drive.</li>
-          <li>Unused credit is lost while payments are simulated. With real payments, a refund process will apply.</li>
-          <li>Payment records are kept for tax law with your name and email removed.</li>
+          <li>Unused simulated credit is not real money. Actual refund handling has not been approved.</li>
+          <li>Some records may be retained under a pseudonym. The final retention schedule and provider deletion workflow are not yet approved.</li>
         </ul>
         {!del ? <button className="btn danger" style={{ alignSelf: 'flex-start' }} onClick={() => setDel(true)}>Delete account…</button> : <>
           <div className="field"><label htmlFor="dc">Type <strong>{user.email}</strong> to confirm</label><input id="dc" className="input" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></div>

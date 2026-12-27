@@ -5,6 +5,8 @@ export interface User {
   id: string;
   name: string;
   email: string;
+  /** Google subject identifier, never an access or refresh token. */
+  googleSub?: string;
   // DPDP data minimisation: we never store date of birth, only that the
   // person declared they are 18 or older at sign-up, and when.
   adultDeclaredAt: string;
@@ -72,7 +74,10 @@ export interface Session {
   idleMinutes: number;
   /** Minutes since Cura on the PC last checked in. */
   minutesSinceHeartbeat: number;
-  state: 'starting' | 'running' | 'stopped';
+  state: 'starting' | 'running' | 'stopping' | 'cleanup_pending' | 'stopped';
+  /** Persisted so a changed provider cannot accidentally release a foreign machine. */
+  provider?: string;
+  simulated?: boolean;
   stopReason?: string;
   endedAt?: string;
 }
@@ -132,6 +137,8 @@ export interface Order {
   status: 'created' | 'paid' | 'failed';
   createdAt: string;
   paymentId?: string;
+  provider?: string;
+  checkoutUrl?: string;
 }
 
 export interface Otp { email: string; codeHash: string; expires: string; purpose: 'login' | 'email_change'; userId?: string; tries: number }
@@ -143,6 +150,8 @@ export interface Settings {
 export interface Db {
   users: User[];
   tokens: Record<string, string>; // token -> userId
+  tokenExpiresAt?: Record<string, string>;
+  policyAcknowledgements?: import('./policies.ts').PolicyAcknowledgement[];
   consents: ConsentRecord[];
   wallets: Record<string, Paise>;
   txns: Txn[];

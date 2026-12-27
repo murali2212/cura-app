@@ -3,9 +3,11 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { Engine, LaunchError, MIN_LAUNCH_MINUTES } from './engine.ts';
 import { eraseUser } from './erase.ts';
+import { policyManifest, listPolicyAcknowledgements, recordPolicyAcknowledgement, PolicyAcknowledgementError } from './policies.ts';
 import { MIN_AGE, NOTICE_VERSION, PURPOSES, ageOn, notice, purposes, type Lang } from './privacy.ts';
 import type { EmailProvider } from './providers/email.ts';
 import type { GpuProvider } from './providers/gpu.ts';
+import type { GoogleAuth, GoogleIntent } from './providers/google-auth.ts';
 import { MockPayments, type PaymentEvent, type PaymentProvider } from './providers/payments.ts';
 import { cleanPath, type StorageProvider } from './providers/storage.ts';
 import { removeSample, seedSample } from './seed.ts';
@@ -35,24 +37,52 @@ export interface AppOptions {
   payments?: PaymentProvider;
   /** Show one-time codes in the API reply. Only while email is the local outbox. */
   devCodes?: boolean;
+  /** Google-only mode fails closed, even when OAuth credentials are absent. */
+  authMode?: 'demo' | 'google';
+  googleAuth?: GoogleAuth;
 }
 
 export function createApp(opts: AppOptions) {
   const { store, gpu, storage, email } = opts;
-  const payments = opts.payments ?? new MockPayments();
+  const payments: PaymentProvider = opts.payments ?? new MockPayments();
   const engine = new Engine(store, gpu);
   const db = store.db;
   const app = express();
   app.use(cors({ origin: [/^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/, 'null'] }));
-  app.post('/payments/webhook', express.text({ type: '*/*' }), wrap(async (req, res) => {
+  app.post('/payments/webhook', express.text({ type: '*/*', limit: '64kb' }), wrap(async (req, res) => {
+    // Only the explicit mock uses this synthetic webhook format. Sandbox links are reconciled by authenticated API read-back.
+    if (!(payments instanceof MockPayments)) return res.status(404).json({ error: 'Webhook not enabled' });
     if (!payments.verify(String(req.body || ''), String(req.header('x-razorpay-signature') || ''))) return res.status(400).json({ error: 'Bad signature' });
-    applyPayment(JSON.parse(String(req.body)) as PaymentEvent);
+    let event: PaymentEvent;
+    try { event = JSON.parse(String(req.body)) as PaymentEvent; } catch { return res.status(400).json({ error: 'Invalid event' }); }
+    if (!event || typeof event.orderId !== 'string' || typeof event.paymentId !== 'string' || !Number.isSafeInteger(event.amount) || !['captured', 'failed'].includes(event.status)) return res.status(400).json({ error: 'Invalid event' });
+    applyPayment(event);
     res.json({ ok: true });
   }));
   app.use(express.json({ limit: '1mb' }));
 
+  const authMode = opts.authMode ?? 'demo';
+  const google = opts.googleAuth;
   const latestConsent = (userId: string, purpose: ConsentPurpose) => db.consents.find((c) => c.userId === userId && c.purpose === purpose);
-  const issue = (userId: string) => { const t = token(); db.tokens[t] = userId; return t; };
+  const issue = (userId: string) => {
+    const t = token();
+    db.tokens[t] = userId;
+    (db.tokenExpiresAt ??= {})[t] = new Date(Date.now() + 12 * 3600_000).toISOString();
+    return t;
+  };
+  const authedUser = (req: Request) => {
+    const t = req.header('authorization')?.match(/^Bearer ([a-f0-9]{48})$/)?.[1];
+    if (!t || !Object.hasOwn(db.tokens, t)) return undefined;
+    const expiry = db.tokenExpiresAt?.[t];
+    const user = db.users.find(u => u.id === db.tokens[t]);
+    if ((expiry && (!Number.isFinite(Date.parse(expiry)) || Date.parse(expiry) <= Date.now())) || (authMode === 'google' && (!expiry || !user?.googleSub))) {
+      delete db.tokens[t];
+      if (db.tokenExpiresAt) delete db.tokenExpiresAt[t];
+      store.save();
+      return undefined;
+    }
+    return user;
+  };
 
   function sendCode(emailAddr: string, purpose: 'login' | 'email_change', userId?: string) {
     const code = String(randomInt(100000, 1000000));
@@ -74,25 +104,96 @@ export function createApp(opts: AppOptions) {
   /** Credit a verified payment exactly once, for exactly the ordered amount. */
   function applyPayment(e: PaymentEvent) {
     const o = db.orders.find((x) => x.id === e.orderId);
-    if (!o || db.processedPayments.includes(e.paymentId)) return;
-    if (e.status === 'captured' && e.amount === o.amount && o.status === 'created') {
+    if (!o || (o.provider ?? 'mock') !== payments.name || db.processedPayments.includes(e.paymentId) || e.amount !== o.amount || o.status !== 'created') return;
+    if (e.status === 'captured') {
       o.status = 'paid'; o.paymentId = e.paymentId;
       engine.addTxn(o.userId, `Credits added · ${o.method}`, o.amount, payments.simulated);
       engine.notify(o.userId, 'payment', 'Credits added', `₹${(o.amount / 100).toLocaleString('en-IN')} added to your wallet${payments.simulated ? ' (simulated payment)' : ''}.`);
-    } else if (e.status === 'failed' && o.status === 'created') {
+    } else if (e.status === 'failed') {
       o.status = 'failed';
       engine.notify(o.userId, 'payment', 'Payment failed', 'No money was taken and no credits were added. You can try again.');
-    }
+    } else return;
     db.processedPayments.push(e.paymentId);
     store.save();
   }
 
   // ---- public ---------------------------------------------------------
-  app.get('/health', (_q, res) => res.json({ ok: true, gpu: gpu.name, storage: storage.name, payments: payments.name }));
+  app.get('/health', (_q, res) => res.set('Cache-Control', 'no-store').json({ ok: true, gpu: gpu.name, gpuSimulated: gpu.simulated !== false, launchAvailable: !gpu.launchBlockReason, launchBlockReason: gpu.launchBlockReason ?? null, rendersAvailable: gpu.supportsRender !== false, storage: storage.name, payments: payments.name, paymentSimulated: payments.simulated, authMode, googleConfigured: !!google, policyStatus: policyManifest().status, publicLaunchReady: false }));
+  app.get('/policies', (_q, res) => res.json(policyManifest()));
   app.get('/privacy/notice', (req, res) => res.json(notice(req.query.lang === 'hi' ? 'hi' : 'en')));
-  app.get('/apps', (_q, res) => res.json(APPS));
+  app.get('/apps', (_q, res) => res.json(gpu.launchBlockReason ? APPS.map(a => a.status === 'available' ? { ...a, status: 'coming_soon', ratePerHour: null } : a) : APPS));
+
+  app.get('/auth/options', (_req, res) => res.set('Cache-Control', 'no-store').json({ google: !!google, demoEmail: authMode === 'demo' }));
+
+  app.post('/auth/google/start', wrap((req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!google) return res.status(503).json({ error: 'Google sign-in is not configured on this service.' });
+    const mode = req.body?.mode;
+    let intent: GoogleIntent;
+    if (mode === 'login') intent = { mode };
+    else if (mode === 'signup') {
+      const age = ageOn(String(req.body?.dob || ''));
+      if (age === null) return res.status(400).json({ error: 'Please enter your date of birth.' });
+      if (age < MIN_AGE) return res.status(403).json({ error: `Reanderly is only for people aged ${MIN_AGE} or older.`, code: 'underage' });
+      const given = req.body?.consents ?? {};
+      if (given.service !== true) return res.status(400).json({ error: 'Please read and accept the privacy notice.', code: 'consent_required' });
+      // The date of birth is discarded, never included in the OAuth state or account.
+      const consents = Object.fromEntries(PURPOSES.map(p => [p.id, given[p.id] === true]));
+      intent = { mode, details: { consents, sample: authMode === 'demo' && req.body?.sample === true, lang: req.body?.lang === 'hi' ? 'hi' : 'en' } };
+    } else return res.status(400).json({ error: 'Choose sign in or account creation.' });
+    try { return res.json(google.start(intent)); }
+    catch { return res.status(429).json({ error: 'Too many sign-in requests. Please try again shortly.' }); }
+  }));
+
+  app.get('/auth/google/callback', wrap(async (req, res) => {
+    res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" });
+    const str = (v: unknown) => typeof v === 'string' ? v : '';
+    const ok = !!google && await google.callback(str(req.query.state), str(req.query.code), !!req.query.error);
+    // No token, user details, or callback query are reflected to the browser.
+    return res.status(ok ? 200 : 400).type('html').send(ok
+      ? '<!doctype html><title>Reanderly sign-in</title><h1>Google verification is complete</h1><p>Return to Reanderly to finish signing in. You may close this tab.</p>'
+      : '<!doctype html><title>Reanderly sign-in</title><h1>Sign-in could not be completed</h1><p>Return to Reanderly and try again.</p>');
+  }));
+
+  app.post('/auth/google/cancel', wrap((req, res) => {
+    google?.cancel(req.body?.pollToken);
+    return res.set('Cache-Control', 'no-store').json({ ok: true });
+  }));
+
+  app.post('/auth/google/poll', wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!google) return res.status(503).json({ error: 'Google sign-in is not configured.' });
+    const result = google.poll(req.body?.pollToken);
+    if (result.status === 'pending' || result.status === 'processing') return res.json({ status: 'pending' });
+    if (result.status === 'expired') return res.status(410).json({ error: 'Google sign-in expired. Try again.' });
+    if (result.status === 'failed') return res.status(400).json({ error: result.error });
+    const { identity, intent } = result;
+    let user = db.users.find(u => u.googleSub === identity.sub);
+    if (db.users.some(u => u.email === identity.email && u.id !== user?.id)) {
+      // Do not silently link a Google ID to a legacy/demo account with the same email.
+      return res.status(409).json({ error: 'An existing account uses this email. Contact support for secure migration.' });
+    }
+    if (!user) {
+      if (intent.mode !== 'signup') return res.status(404).json({ error: 'No Reanderly account is linked to this Google account. Create an account first.' });
+      const { consents, lang, sample } = intent.details;
+      user = { id: id(), googleSub: identity.sub, name: identity.name || 'Google user', email: identity.email, adultDeclaredAt: now(), createdAt: now(), lastActiveAt: now(), lang };
+      db.users.push(user);
+      db.wallets[user.id] = 0;
+      db.settings[user.id] = { ...DEFAULT_SETTINGS };
+      for (const p of PURPOSES) db.consents.unshift({ id: id(), userId: user.id, purpose: p.id, granted: consents[p.id] === true, noticeVersion: NOTICE_VERSION, at: now(), via: 'signup' });
+      if (sample) await seedSample(db, user.id, user.name, user.email, storage);
+    } else {
+      user.email = identity.email; // same verified provider subject; never link by email alone
+      user.lastActiveAt = now();
+      user.inactivityWarnedAt = undefined;
+    }
+    const t = issue(user.id);
+    store.save();
+    return res.json({ status: 'complete', token: t, user });
+  }));
 
   app.post('/auth/signup', wrap(async (req, res) => {
+    if (authMode !== 'demo') return res.status(403).json({ error: 'Use Google sign-in to create an account.' });
     const { name, email: em, dob, consents, sample, lang } = req.body || {};
     const cleanName = String(name || '').trim().slice(0, 80);
     const cleanEmail = String(em || '').trim().toLowerCase();
@@ -118,16 +219,19 @@ export function createApp(opts: AppOptions) {
 
   // Sign-in by a one-time code sent to the email. Real email: Amazon SES.
   app.post('/auth/login', wrap((req, res) => {
+    if (authMode !== 'demo') return res.status(403).json({ error: 'Use Google sign-in.' });
     const e = String(req.body?.email || '').trim().toLowerCase();
     const user = db.users.find((u) => u.email === e);
     if (!user) return res.status(404).json({ error: 'No account with this email. Create one instead.' });
+    if (user.googleSub) return res.status(403).json({ error: 'Use Google sign-in for this account.' });
     res.json({ sent: true, ...sendCode(e, 'login', user.id) });
   }));
   app.post('/auth/verify', wrap((req, res) => {
+    if (authMode !== 'demo') return res.status(403).json({ error: 'Use Google sign-in.' });
     const e = String(req.body?.email || '').trim().toLowerCase();
     const o = checkCode(e, 'login', req.body?.code);
     const user = o && db.users.find((u) => u.email === e);
-    if (!user) return res.status(400).json({ error: 'That code is wrong or has expired.' });
+    if (!user || user.googleSub) return res.status(400).json({ error: 'That code is wrong or has expired.' });
     const t = issue(user.id);
     store.save();
     res.json({ token: t, user });
@@ -136,8 +240,7 @@ export function createApp(opts: AppOptions) {
   app.post('/grievances', wrap((req, res) => {
     const { email: em, subject, body } = req.body || {};
     if (!em || !subject || !body) return res.status(400).json({ error: 'Email, subject and details are required.' });
-    const auth = req.header('authorization')?.replace(/^Bearer /, '');
-    const uid = (auth && db.tokens[auth]) || null;
+    const uid = authedUser(req)?.id ?? null;
     const days = 30;
     const g = { id: id(), ticket: 'CUR-' + String(db.grievances.length + 1001), userId: uid, email: String(em).slice(0, 200), subject: String(subject).slice(0, 200), body: String(body).slice(0, 5000), at: now(), dueAt: new Date(Date.now() + days * 86400000).toISOString(), status: 'open' as const };
     db.grievances.push(g);
@@ -148,9 +251,7 @@ export function createApp(opts: AppOptions) {
 
   // ---- signed in --------------------------------------------------------
   app.use((req, res, next) => {
-    const t = req.header('authorization')?.replace(/^Bearer /, '') || '';
-    const uid = db.tokens[t];
-    const user = uid && db.users.find((u) => u.id === uid);
+    const user = authedUser(req);
     if (!user) return res.status(401).json({ error: 'Please sign in.' });
     if (Date.now() - new Date(user.lastActiveAt || 0).getTime() > 3600000) { user.lastActiveAt = now(); user.inactivityWarnedAt = undefined; store.save(); }
     (req as Authed).user = user;
@@ -158,7 +259,9 @@ export function createApp(opts: AppOptions) {
   });
 
   app.post('/auth/logout', wrap((req, res) => {
-    delete db.tokens[req.header('authorization')!.replace(/^Bearer /, '')];
+    const t = req.header('authorization')!.replace(/^Bearer /, '');
+    delete db.tokens[t];
+    if (db.tokenExpiresAt) delete db.tokenExpiresAt[t];
     store.save();
     res.json({ ok: true });
   }));
@@ -174,12 +277,14 @@ export function createApp(opts: AppOptions) {
   }));
   // Changing email needs a code sent to the new address (DPDP s.12, and no account takeover).
   app.post('/me/email', wrap((req, res) => {
+    if (req.user.googleSub || authMode !== 'demo') return res.status(403).json({ error: 'Change your email through your Google account; it will update at your next sign-in.' });
     const e = String(req.body?.email || '').trim().toLowerCase();
     if (!EMAIL_RE.test(e)) return res.status(400).json({ error: 'Please enter a valid email.' });
     if (db.users.some((u) => u.email === e)) return res.status(409).json({ error: 'That email is already used.' });
     res.json({ sent: true, ...sendCode(e, 'email_change', req.user.id) });
   }));
   app.post('/me/email/verify', wrap((req, res) => {
+    if (req.user.googleSub || authMode !== 'demo') return res.status(403).json({ error: 'Change your email through your Google account.' });
     const e = String(req.body?.email || '').trim().toLowerCase();
     const o = checkCode(e, 'email_change', req.body?.code);
     if (!o || o.userId !== req.user.id) return res.status(400).json({ error: 'That code is wrong or has expired.' });
@@ -292,6 +397,13 @@ export function createApp(opts: AppOptions) {
     res.json({ ok: true });
   }));
 
+  // ---- provider readiness (read-only) ----------------------------------
+  app.get('/infrastructure/preflight', wrap(async (_req, res) => {
+    if (!gpu.preflight) return res.json({ provider: gpu.name, simulated: gpu.simulated !== false, reachable: null, launchAvailable: !gpu.launchBlockReason });
+    try { return res.json({ provider: gpu.name, simulated: false, ...(await gpu.preflight()), launchAvailable: !gpu.launchBlockReason, blocker: gpu.launchBlockReason ?? null }); }
+    catch { return res.status(503).json({ error: 'Provider preflight is unavailable. No machine was created.' }); }
+  }));
+
   // ---- sessions ---------------------------------------------------------
   app.post('/sessions', wrap(async (req, res) => {
     try {
@@ -320,6 +432,7 @@ export function createApp(opts: AppOptions) {
   // ---- renders ----------------------------------------------------------
   app.get('/renders', wrap((req, res) => res.json(db.renders.filter((r) => r.userId === req.user.id).map((r) => ({ ...r, project: db.projects.find((p) => p.id === r.projectId)?.name ?? '—' })))));
   app.post('/renders', wrap((req, res) => {
+    if (gpu.supportsRender === false) return res.status(409).json({ error: 'Real cloud render integration is not verified yet.', code: 'provider_not_ready' });
     const p = db.projects.find((x) => x.id === req.body?.projectId && x.userId === req.user.id);
     if (!p) return res.status(400).json({ error: 'Pick a project.' });
     if (p.appId !== 'blender') return res.status(400).json({ error: 'Cloud renders are for Blender projects for now.' });
@@ -332,6 +445,7 @@ export function createApp(opts: AppOptions) {
   app.post('/renders/:id/:action', wrap((req, res) => {
     const r = db.renders.find((x) => x.id === req.params.id && x.userId === req.user.id);
     if (!r) return res.status(404).json({ error: 'Not found' });
+    if (req.params.action === 'rerun' && gpu.supportsRender === false) return res.status(409).json({ error: 'Real cloud render integration is not verified yet.', code: 'provider_not_ready' });
     if (req.params.action === 'cancel' && (r.state === 'queued' || r.state === 'rendering')) r.state = 'cancelled';
     else if (req.params.action === 'rerun' && (r.state === 'failed' || r.state === 'cancelled')) { r.state = 'queued'; r.error = undefined; }
     else return res.status(400).json({ error: 'Not allowed now.' });
@@ -372,28 +486,58 @@ export function createApp(opts: AppOptions) {
 
   // ---- wallet & payments ----------------------------------------------------
   app.get('/wallet', wrap((req, res) => res.json({ balance: engine.balance(req.user.id), txns: db.txns.filter((t) => t.userId === req.user.id).slice(0, 200) })));
+  app.get('/payments/options', wrap((_req, res) => res.json({ provider: payments.name, simulated: payments.simulated, enabled: payments.name !== 'disabled' })));
   app.post('/payments/orders', wrap(async (req, res) => {
-    const amount = Number(req.body?.amount) | 0;
+    if (payments.name === 'disabled') return res.status(503).json({ error: 'Payments are disabled in this pilot.' });
+    if (authMode === 'google' && !listPolicyAcknowledgements(db.policyAcknowledgements ?? [], req.user.id).some(x => x.version === policyManifest().version)) return res.status(409).json({ error: 'Read and acknowledge the draft policies under Settings before opening a test checkout.', code: 'policy_acknowledgement_required' });
+    const amount = req.body?.amount;
     if (!TOPUPS.includes(amount)) return res.status(400).json({ error: 'Pick ₹200, ₹500, ₹1,000 or ₹2,000.' });
     const method = ['UPI', 'Card', 'Net banking'].includes(req.body?.method) ? req.body.method : 'UPI';
-    const { providerOrderId } = await payments.createOrder(amount, req.user.id);
-    const o = { id: providerOrderId, userId: req.user.id, amount, method, status: 'created' as const, createdAt: now() };
+    const requestId = req.body?.requestId;
+    if (payments.name === 'cashfree_sandbox' && (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId))) return res.status(400).json({ error: 'A unique checkout request ID is required.' });
+    let created: Awaited<ReturnType<PaymentProvider['createOrder']>>;
+    try { created = await payments.createOrder(amount, req.user.id, requestId); } catch { return res.status(503).json({ error: 'Payment provider could not create a sandbox order. Try again with the same request.' }); }
+    const { providerOrderId, checkoutUrl } = created;
+    const existing = db.orders.find(x => x.id === providerOrderId);
+    if (existing) {
+      if (existing.userId !== req.user.id || existing.amount !== amount || existing.provider !== payments.name) return res.status(409).json({ error: 'Order conflict.' });
+      return res.json({ ...existing, simulated: payments.simulated });
+    }
+    const o = { id: providerOrderId, provider: payments.name, checkoutUrl, userId: req.user.id, amount, method, status: 'created' as const, createdAt: now() };
     db.orders.push(o);
     store.save();
     res.status(201).json({ ...o, simulated: payments.simulated });
   }));
-  app.get('/payments/orders/:id', wrap((req, res) => {
+  app.get('/payments/orders/:id', wrap(async (req, res) => {
     const o = db.orders.find((x) => x.id === req.params.id && x.userId === req.user.id);
-    return o ? res.json(o) : res.status(404).json({ error: 'Not found' });
+    if (!o) return res.status(404).json({ error: 'Not found' });
+    if (o.status === 'created' && o.provider === payments.name && payments.reconcile) {
+      try { const e = await payments.reconcile(o.id, o.amount); if (e) applyPayment(e); }
+      catch { return res.status(503).json({ error: 'Could not verify the sandbox payment yet. No credits were added by this request.' }); }
+    }
+    return res.json({ ...o, simulated: true }); // every supported payment mode is non-cash
   }));
   // Stand-in for the payment page while payments are mocked. Goes through the same signed-event path.
   app.post('/payments/orders/:id/simulate', wrap((req, res) => {
     if (!(payments instanceof MockPayments)) return res.status(404).json({ error: 'Not available' });
     const o = db.orders.find((x) => x.id === req.params.id && x.userId === req.user.id);
-    if (!o) return res.status(404).json({ error: 'Not found' });
+    if (!o || (o.provider ?? 'mock') !== 'mock') return res.status(404).json({ error: 'Not found' });
     const ev = payments.event({ orderId: o.id, paymentId: 'pay_mock_' + id().slice(0, 10), amount: o.amount, status: req.body?.outcome === 'fail' ? 'failed' : 'captured' });
     if (payments.verify(ev.raw, ev.signature)) applyPayment(JSON.parse(ev.raw));
     res.json({ order: o, balance: engine.balance(req.user.id) });
+  }));
+
+  // ---- versioned draft acknowledgement (not binding terms) ----
+  app.get('/policies/acknowledgements', wrap((req, res) => res.json({ records: listPolicyAcknowledgements(db.policyAcknowledgements ?? [], req.user.id) })));
+  app.post('/policies/acknowledgements', wrap((req, res) => {
+    try {
+      const recorded = recordPolicyAcknowledgement(db.policyAcknowledgements ??= [], req.user.id, req.body);
+      store.save();
+      res.status(recorded.created ? 201 : 200).json(recorded);
+    } catch (e) {
+      if (e instanceof PolicyAcknowledgementError) return res.status(e.status).json({ error: e.message, code: e.code });
+      throw e;
+    }
   }));
 
   // ---- privacy & data rights (DPDP Act 2023) ------------------------------
@@ -430,7 +574,7 @@ export function createApp(opts: AppOptions) {
       exportedAt: now(),
       summary: { whatWeHold: n.dataWeCollect, whyWeUseIt: n.purposes, whoProcessesIt: n.processors, whereItIsStored: n.whereStored, howLongWeKeepIt: n.retention },
       user: req.user, settings: db.settings[uid],
-      consents: db.consents.filter((c) => c.userId === uid), walletBalance: engine.balance(uid),
+      consents: db.consents.filter((c) => c.userId === uid), policyAcknowledgements: listPolicyAcknowledgements(db.policyAcknowledgements ?? [], uid), walletBalance: engine.balance(uid),
       transactions: db.txns.filter((t) => t.userId === uid), payments: db.orders.filter((o) => o.userId === uid),
       projects: db.projects.filter((p) => p.userId === uid), sessions: db.sessions.filter((s) => s.userId === uid),
       renders: db.renders.filter((r) => r.userId === uid), complaints: db.grievances.filter((g) => g.userId === uid),
@@ -444,9 +588,11 @@ export function createApp(opts: AppOptions) {
   }));
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof LaunchError) return res.status(409).json({ error: err.message, code: err.code });
     if (err.message === 'bad path' || err.message === 'bad user') return res.status(400).json({ error: 'Invalid path.' });
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return res.status(404).json({ error: 'Not found' });
-    console.error(err);
+    // Avoid logging provider response bodies, tokens or personal data.
+    console.error('[reanderly] Request failed', err.name);
     res.status(500).json({ error: 'Something went wrong.' });
   });
 

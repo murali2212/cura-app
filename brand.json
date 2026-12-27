@@ -1,5 +1,5 @@
 {
-  "product": "Cura",
+  "product": "Reanderly",
   "legalEntity": "[YOUR COMPANY NAME]",
   "address": "[REGISTERED ADDRESS, INDIA]",
   "supportEmail": "[support@yourdomain]",
@@ -8,6 +8,6 @@
     "email": "[grievance@yourdomain]",
     "responseDays": 30
   },
-  "privacyNoticeVersion": "2026-12-06",
+  "privacyNoticeVersion": "2026-12-27-draft-1",
   "minimumAge": 18
 }
