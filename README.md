@@ -1,12 +1,16 @@
-# Cura
+# Reanderly (formerly Cura)
 
 Desktop app for renting cloud Windows GPU machines in India: open Blender or DaVinci Resolve on a cloud GPU, keep files on Cloud Drive, run renders, pay per minute from a prepaid ₹ wallet.
 
 **Status:** UI rebuilt from the "Cura — Desktop App UI" design (red + black), with the changes agreed later: video previews, a Home carousel, glass buttons, search, notifications and no separate Apps tab. The cloud is **mocked**: GPU machines and renders are simulated, payments are simulated (you pick success or failure), sign-in codes are written to a local outbox, and Cloud Drive stores files on your own disk (or AWS S3 if you set it up). Nothing costs money yet. See [docs/CONNECT_PROVIDERS.md](docs/CONNECT_PROVIDERS.md).
 
+## Private demo readiness branch
+
+See [Windows setup and pilot modes](docs/DEMO-SETUP.md) for the current configuration, real Google OAuth and Cashfree sandbox paths, IBEE preflight and remaining launch blockers. The original description below applies to the default local simulation.
+
 ## Run it
 
-You need [Node.js 20+](https://nodejs.org) and Git.
+You need [Node.js 22+](https://nodejs.org) and Git.
 
 ```bash
 git clone https://github.com/murali2212/cura-app.git

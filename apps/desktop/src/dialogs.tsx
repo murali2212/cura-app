@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { api, ApiError, type Order, type Project, type Session } from './api';
+import { useEffect, useRef, useState } from 'react';
+import { api, ApiError, desktop, type Order, type Project, type Session } from './api';
 import { ARTS, rupees } from './format';
 import { Modal, useCura } from './ui';
 
@@ -12,10 +12,13 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
   const [method, setMethod] = useState(0);
   const [busy, setBusy] = useState(false);
   const [order, setOrder] = useState<Order | null>(null);
+  const [paymentMode, setPaymentMode] = useState<{provider: string; enabled: boolean} | null>(null);
+  const requestRef = useRef(crypto.randomUUID());
+  useEffect(() => { api<{provider:string; enabled:boolean}>('GET', '/payments/options').then(setPaymentMode).catch(() => setPaymentMode({provider:'unavailable', enabled:false})); }, []);
   const bal = status?.balance ?? 0;
   const start = async () => {
     setBusy(true);
-    try { setOrder(await api<Order>('POST', '/payments/orders', { amount: AMOUNTS[amt], method: METHODS[method] })); }
+    try { setOrder(await api<Order>('POST', '/payments/orders', { amount: AMOUNTS[amt], method: METHODS[method], requestId: requestRef.current })); }
     catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
   };
   // Stand-in for the payment provider's page. The server only credits a verified, signed payment event.
@@ -29,20 +32,45 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
       if (r.order.status === 'paid') toast(`${rupees(r.order.amount, false)} added (simulated payment).`);
     } catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
   };
+  const checkPayment = async () => {
+    if (!order) return;
+    setBusy(true);
+    try {
+      const next = await api<Order>('GET', '/payments/orders/' + encodeURIComponent(order.id));
+      setOrder(next); await refresh();
+      if (next.status === 'paid') toast('Cashfree sandbox payment verified. Test credits added.');
+      else toast('Payment is not confirmed yet. No test credits added.');
+    } catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
+  };
+  const openCheckout = async () => {
+    if (!order?.checkoutUrl) return;
+    try {
+      const url = new URL(order.checkoutUrl);
+      if (url.origin !== 'https://payments-test.cashfree.com' || !url.pathname.startsWith('/links/')) throw new Error('Unexpected test payment URL.');
+      if (desktop) await desktop.openCashfreeCheckout(url.href);
+      else window.open(url.href, '_blank', 'noopener,noreferrer');
+    } catch (e) { toast((e as Error).message, true); }
+  };
+  const sandbox = order?.provider === 'cashfree_sandbox';
   if (order) return (
     <Modal label="Payment" kicker="Wallet · payment" title={order.status === 'paid' ? 'Credits added' : order.status === 'failed' ? 'Payment failed' : `Pay ${rupees(order.amount, false)}`} onClose={onClose} narrow>
-      {order.status === 'created' && <>
-        <div className="callout"><span className="chip sim">Simulated</span>Real payments (Razorpay) aren’t connected yet. Choose what the payment page would return. Nothing is charged.</div>
+      {order.status === 'created' && sandbox && <>
+        <div className="callout"><span className="chip sim">Cashfree sandbox</span>Open the real test checkout in your browser. This is not a real payment and credits have no cash value.</div>
+        <div className="mono muted">Order {order.id}</div>
+        <div className="dialog-foot"><button className="btn glass" onClick={openCheckout} disabled={busy || !order.checkoutUrl}>Open test checkout</button><span className="spacer" /><button className="btn glass primary" onClick={checkPayment} disabled={busy}>Check payment status</button></div>
+      </>}
+      {order.status === 'created' && !sandbox && <>
+        <div className="callout"><span className="chip sim">Simulated</span>Real payments are not enabled. Choose what the payment page would return. Nothing is charged.</div>
         <div className="mono muted" style={{ fontSize: 13 }}>Order {order.id} · {order.method}</div>
         <div className="dialog-foot"><button className="btn glass" onClick={() => simulate('fail')} disabled={busy}>Simulate a failed payment</button><span className="spacer" /><button className="btn glass primary" onClick={() => simulate('success')} disabled={busy}>Simulate a successful payment</button></div>
       </>}
       {order.status === 'paid' && <>
-        <div className="callout"><span className="chip sim">Simulated</span>{rupees(order.amount, false)} of test credit was added after the server checked the payment signature.</div>
+        <div className="callout"><span className="chip sim">{sandbox ? 'Cashfree sandbox' : 'Simulated'}</span>{rupees(order.amount, false)} of test credit was added after server verification. No real money was charged.</div>
         <div className="dialog-foot"><span className="muted">Balance: <strong style={{ color: 'var(--text)' }}>{rupees(bal)}</strong></span><span className="spacer" /><button className="btn glass primary" onClick={onClose}>Done</button></div>
       </>}
       {order.status === 'failed' && <>
         <div className="callout err">The payment didn’t go through. No money was taken and no credits were added.</div>
-        <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Close</button><button className="btn glass primary" onClick={() => setOrder(null)}>Try again</button></div>
+        <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Close</button><button className="btn glass primary" onClick={() => { requestRef.current = crypto.randomUUID(); setOrder(null); }}>Try again</button></div>
       </>}
     </Modal>
   );
@@ -52,7 +80,7 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
         {AMOUNTS.map((v, i) => {
           const min = Math.floor(v / 100);
           return (
-            <button key={v} className={`amount${amt === i ? ' on' : ''}`} onClick={() => setAmt(i)} aria-pressed={amt === i}>
+            <button key={v} className={`amount${amt === i ? ' on' : ''}`} onClick={() => { requestRef.current = crypto.randomUUID(); setAmt(i); }} aria-pressed={amt === i}>
               <strong>{rupees(v, false)}</strong><span>≈ {Math.floor(min / 60)} h {min % 60} m of Blender</span>
             </button>
           );
@@ -64,12 +92,12 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
           {METHODS.map((m, i) => <button key={m} className={`chip-btn${method === i ? ' on' : ''}`} onClick={() => setMethod(i)} aria-pressed={method === i}>{m}</button>)}
         </div>
       </div>
-      <div className="callout"><span className="chip sim">Simulated</span>Payments are not connected yet. Nothing will be charged.</div>
+      <div className="callout"><span className="chip sim">{paymentMode?.provider === 'cashfree_sandbox' ? 'Cashfree sandbox' : 'Demo'}</span>{!paymentMode ? 'Checking payment availability…' : !paymentMode.enabled ? 'Payments are disabled in this pilot.' : 'Only test credits are available. No real money will be charged.'}</div>
       <div className="dialog-foot">
         <span className="muted" style={{ fontSize: 14 }}>Balance after payment: <strong style={{ color: 'var(--text)' }}>{rupees(bal + AMOUNTS[amt])}</strong></span>
         <span className="spacer" />
         <button className="btn glass" onClick={onClose}>Cancel</button>
-        <button className="btn glass primary" onClick={start} disabled={busy}>Continue to pay {rupees(AMOUNTS[amt], false)}</button>
+        <button className="btn glass primary" onClick={start} disabled={busy || !paymentMode?.enabled}>Continue to pay {rupees(AMOUNTS[amt], false)}</button>
       </div>
     </Modal>
   );
@@ -105,7 +133,7 @@ export function StoppedDialog({ session, onClose }: { session: Session; onClose:
   return (
     <Modal label="Session stopped" kicker="Session stopped" title={`${session.app ?? 'Your app'} stopped`} onClose={onClose} narrow>
       <div className="callout warn"><strong>{session.stopReason}.</strong></div>
-      <p className="dlg-p">It ran {session.billedMinutes} min and cost {rupees(session.cost)}. Your files on Cloud Drive are saved.</p>
+      <p className="dlg-p">It ran {session.billedMinutes} min and cost {rupees(session.cost)}. Files already saved to Cloud Drive remain there; unsaved guest work is not recovered by this demo.</p>
       <div className="dialog-foot"><span className="spacer" />{credit && <button className="btn glass" onClick={() => open({ kind: 'credits' })}>Add credits</button>}<button className="btn glass primary" onClick={onClose}>OK</button></div>
     </Modal>
   );
@@ -194,7 +222,7 @@ export function NewRenderDialog({ projectId, onClose }: { projectId?: string; on
     try {
       await api('POST', '/renders', { projectId: pid, name: name || 'Render', frames });
       await refresh();
-      toast('Render queued. It runs on a cloud GPU even with no app open.');
+      toast('Simulated render queued. No real GPU is allocated.');
       onClose();
       go('renders');
     } catch (e) { setErr((e as ApiError).message); }

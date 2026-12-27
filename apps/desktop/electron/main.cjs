@@ -21,7 +21,7 @@ function createWindow() {
     minHeight: 700,
     show: !startedHidden,
     backgroundColor: '#0A0A0A',
-    title: 'Cura',
+    title: 'Reanderly',
     autoHideMenuBar: true,
     // No grey Windows title bar: Cura's own dark top bar goes to the top edge and
     // the minimise / maximise / close buttons sit on it.
@@ -39,9 +39,10 @@ function createWindow() {
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 
-  // Links open in the normal browser, never inside Cura.
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
-  win.webContents.on('will-navigate', (e, url) => { if (url !== win.webContents.getURL()) { e.preventDefault(); shell.openExternal(url); } });
+  // Links open in the normal browser, never inside Cura. Never delegate
+  // arbitrary schemes (file:, shell custom handlers, etc.) to the OS.
+  win.webContents.setWindowOpenHandler(({ url }) => { openWebLink(url).catch(() => {}); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e, url) => { if (url !== win.webContents.getURL()) { e.preventDefault(); openWebLink(url).catch(() => {}); } });
   win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
 }
 
@@ -64,7 +65,7 @@ const fmtTime = (iso) => {
 
 function updateTray() {
   if (!tray) return;
-  const items = [{ label: 'Open Cura', click: showWin }, { type: 'separator' }];
+  const items = [{ label: 'Open Reanderly', click: showWin }, { type: 'separator' }];
   if (session) {
     items.push(
       { label: `${session.app}${session.project ? ' · ' + session.project : ''}`, enabled: false },
@@ -73,9 +74,9 @@ function updateTray() {
       { type: 'separator' }
     );
   } else items.push({ label: 'No app running', enabled: false }, { type: 'separator' });
-  items.push({ label: 'Quit Cura', click: () => { quitting = true; app.quit(); } });
+  items.push({ label: 'Quit Reanderly', click: () => { quitting = true; app.quit(); } });
   tray.setContextMenu(Menu.buildFromTemplate(items));
-  tray.setToolTip(session ? `Cura · ${session.app} running · ₹${(session.cost / 100).toFixed(2)}` : 'Cura');
+  tray.setToolTip(session ? `Reanderly · ${session.app} running · ₹${(session.cost / 100).toFixed(2)}` : 'Reanderly');
 }
 
 function createTray() {
@@ -103,6 +104,21 @@ function syncOverlay() {
 }
 function pushOverlay() { if (overlay && session) overlay.webContents.executeJavaScript(`render(${JSON.stringify(session)})`).catch(() => {}); }
 
+async function openWebLink(value) {
+  const url = new URL(value);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Unsupported web link');
+  return shell.openExternal(url.href);
+}
+ipcMain.handle('cura:google-auth', async (_e, value) => {
+  const url = new URL(value);
+  if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth' || url.username || url.password) throw new Error('Invalid Google sign-in link');
+  return shell.openExternal(url.href);
+});
+ipcMain.handle('cura:cashfree-checkout', async (_e, value) => {
+  const url = new URL(value);
+  if (url.origin !== 'https://payments-test.cashfree.com' || !url.pathname.startsWith('/links/') || url.username || url.password) throw new Error('Invalid Cashfree checkout link');
+  return shell.openExternal(url.href);
+});
 ipcMain.handle('cura:idle-seconds', () => powerMonitor.getSystemIdleTime());
 ipcMain.on('cura:session', (_e, s) => { session = s; updateTray(); syncOverlay(); });
 ipcMain.on('cura:overlay', (_e, on) => { overlayOn = !!on; syncOverlay(); });

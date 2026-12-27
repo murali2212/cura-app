@@ -9,7 +9,8 @@ export interface PaymentEvent { orderId: string; paymentId: string; amount: numb
 export interface PaymentProvider {
   readonly name: string;
   readonly simulated: boolean;
-  createOrder(amount: number, receipt: string): Promise<{ providerOrderId: string }>;
+  createOrder(amount: number, receipt: string, requestId?: string): Promise<{ providerOrderId: string; checkoutUrl?: string }>;
+  reconcile?(orderId: string, amount: number): Promise<PaymentEvent | null>;
   /** Check the webhook signature over the raw body. */
   verify(rawBody: string, signature: string): boolean;
 }
@@ -28,4 +29,12 @@ export class MockPayments implements PaymentProvider {
   }
   /** What the payment page would send back. Only the mock can do this. */
   event(e: PaymentEvent) { const raw = JSON.stringify(e); return { raw, signature: signBody(this.secret, raw) }; }
+}
+
+/** Private identity pilot without available or approved test payment credentials. */
+export class DisabledPayments implements PaymentProvider {
+  readonly name = 'disabled';
+  readonly simulated = true;
+  async createOrder(): Promise<{ providerOrderId: string }> { throw new Error('Payments are disabled'); }
+  verify() { return false; }
 }

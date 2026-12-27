@@ -21,7 +21,9 @@ export interface StorageProvider {
 /** Rejects "..", absolute paths and anything that escapes the user's folder. */
 export function cleanPath(p: string): string {
   const parts = String(p || '').replace(/\\/g, '/').split('/').filter((s) => s && s !== '.');
-  if (parts.some((s) => s === '..' || s.includes('\0'))) throw new Error('bad path');
+  // Keep paths portable to Windows: reject drive letters, NTFS alternate streams,
+  // device names and trailing spaces/dots rather than normalizing into a different file.
+  if (parts.some((s) => s === '..' || /[<>:"|?*\x00-\x1f]/.test(s) || /[ .]$/.test(s) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(s))) throw new Error('bad path');
   return parts.join('/');
 }
 
@@ -87,8 +89,12 @@ export class LocalDiskStorage implements StorageProvider {
  */
 export async function makeS3Storage(bucket: string, region: string): Promise<StorageProvider> {
   const s3 = await import('@aws-sdk/client-s3');
-  // DPDP s.16: personal data stays in India.
-  if (!/^ap-south-(1|2)$/.test(region) && !process.env.S3_ENDPOINT) console.warn(`[cura] WARNING: S3 region ${region} is outside India. Use ap-south-1 (Mumbai).`);
+  // Region/transfer terms must be verified for the actual pilot; do not assert compliance.
+  if (!/^ap-south-(1|2)$/.test(region) && !process.env.S3_ENDPOINT) console.warn('[reanderly] S3 region is outside the planned India regions; verify location and transfer terms.');
+  if (process.env.S3_ENDPOINT) {
+    const url = new URL(process.env.S3_ENDPOINT);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('S3_ENDPOINT must be a trusted HTTPS endpoint.');
+  }
   const client = new s3.S3Client({ region, endpoint: process.env.S3_ENDPOINT || undefined, forcePathStyle: !!process.env.S3_ENDPOINT });
   const key = (u: string, p: string) => `users/${safeUser(u)}/${cleanPath(p)}`;
   const listAll = async (prefix: string) => {
@@ -105,9 +111,17 @@ export async function makeS3Storage(bucket: string, region: string): Promise<Sto
     name: 's3',
     async list(u, p) {
       const prefix = key(u, p) ? key(u, p).replace(/\/?$/, '/') : `users/${safeUser(u)}/`;
-      const r = await client.send(new s3.ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/' }));
-      const folders = (r.CommonPrefixes || []).map((c) => { const name = c.Prefix!.slice(prefix.length).replace(/\/$/, ''); return { name, path: cleanPath(p + '/' + name), isFolder: true, size: 0, modifiedAt: '' }; });
-      const files = (r.Contents || []).filter((o) => o.Key !== prefix && !o.Key!.endsWith('/.keep')).map((o) => { const name = o.Key!.slice(prefix.length); return { name, path: cleanPath(p + '/' + name), isFolder: false, size: o.Size || 0, modifiedAt: o.LastModified?.toISOString() || '' }; });
+      const prefixes: {Prefix?: string}[] = [];
+      const objects: {Key?: string;Size?: number;LastModified?: Date}[] = [];
+      let token: string | undefined;
+      do {
+        const page = await client.send(new s3.ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/', ContinuationToken: token }));
+        prefixes.push(...(page.CommonPrefixes || []));
+        objects.push(...(page.Contents || []));
+        token = page.IsTruncated ? page.NextContinuationToken : undefined;
+      } while (token);
+      const folders = prefixes.map((c) => { const name = c.Prefix!.slice(prefix.length).replace(/\/$/, ''); return { name, path: cleanPath(p + '/' + name), isFolder: true, size: 0, modifiedAt: '' }; });
+      const files = objects.filter((o) => o.Key !== prefix && !o.Key!.endsWith('/.keep')).map((o) => { const name = o.Key!.slice(prefix.length); return { name, path: cleanPath(p + '/' + name), isFolder: false, size: o.Size || 0, modifiedAt: o.LastModified?.toISOString() || '' }; });
       return [...folders, ...files];
     },
     async put(u, p, data) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p), Body: data, ServerSideEncryption: 'AES256' })); },
@@ -117,7 +131,13 @@ export async function makeS3Storage(bucket: string, region: string): Promise<Sto
     },
     async mkdir(u, p) { await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key(u, p) + '/.keep', Body: '', ServerSideEncryption: 'AES256' })); },
     async remove(u, p) {
-      for (const o of await listAll(key(u, p))) await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: o.Key! }));
+      if (!cleanPath(p)) throw new Error('bad path');
+      const exact = key(u, p);
+      // Delete the exact object and its slash-delimited children, never names that
+      // happen to share its prefix (e.g. project-a-backup vs project-a).
+      const descendants = await listAll(exact + '/');
+      await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: exact }));
+      for (const o of descendants) if (o.Key?.startsWith(exact + '/')) await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: o.Key }));
     },
     async removeAll(u) {
       for (const o of await listAll(`users/${safeUser(u)}/`)) await client.send(new s3.DeleteObjectCommand({ Bucket: bucket, Key: o.Key! }));

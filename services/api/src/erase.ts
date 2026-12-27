@@ -14,11 +14,14 @@ export async function eraseUser(store: Store, engine: Engine, storage: StoragePr
   const db = store.db;
   const s = engine.running(uid);
   if (s) await engine.stop(s, 'Account deleted');
+  // Keep the account and recovery records if provider cleanup is unresolved.
+  if (engine.running(uid)) throw new Error('Session cleanup pending');
   await storage.removeAll(uid);
   const alias = pseudonym(uid);
   const email = db.users.find((u) => u.id === uid)?.email;
   for (const t of db.txns) if (t.userId === uid) t.userId = alias;
   for (const c of db.consents) if (c.userId === uid) c.userId = alias;
+  for (const a of db.policyAcknowledgements ?? []) if (a.userId === uid) a.userId = alias;
   for (const o of db.orders) if (o.userId === uid) o.userId = alias;
   for (const g of db.grievances) if (g.userId === uid || (email && g.email === email)) { g.userId = alias; g.email = '[erased]'; }
   db.projects = db.projects.filter((p) => p.userId !== uid);
@@ -28,7 +31,7 @@ export async function eraseUser(store: Store, engine: Engine, storage: StoragePr
   if (email) db.otps = db.otps.filter((o) => o.email !== email && o.userId !== uid);
   delete db.wallets[uid];
   delete db.settings[uid];
-  for (const [t, u] of Object.entries(db.tokens)) if (u === uid) delete db.tokens[t];
+  for (const [t, u] of Object.entries(db.tokens)) if (u === uid) { delete db.tokens[t]; if (db.tokenExpiresAt) delete db.tokenExpiresAt[t]; }
   db.users = db.users.filter((u) => u.id !== uid);
   db.erasureLog.push({ userIdHash: hash(uid), at: now(), reason });
   store.save();

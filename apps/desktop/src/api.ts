@@ -47,14 +47,14 @@ export interface User { id: string; name: string; email: string; createdAt: stri
 export interface App { id: string; name: string; version: string; versions: string[]; ratePerHour: number | null; status: 'available' | 'coming_soon' | 'planned'; art: string }
 export interface Person { name: string; email: string; role: string; lastSeenAt?: string }
 export interface Project { id: string; name: string; appId: string; description: string; cover: number | null; showTitleOnCover: boolean; openedAt: string; sizeBytes: number; files: number; minutesUsed: number; spent: number; monthlyLimit: number; preview?: string | null; sample?: boolean; people?: Person[]; versions: { id: string; note: string; at: string; sizeBytes: number }[] }
-export interface Session { id: string; appId: string; app?: string; project?: string | null; projectId: string | null; state: 'starting' | 'running' | 'stopped'; startedAt: string; endedAt?: string; billedMinutes: number; cost: number; ratePerHour: number; stopReason?: string }
+export interface Session { id: string; appId: string; app?: string; project?: string | null; projectId: string | null; state: 'starting' | 'running' | 'stopping' | 'cleanup_pending' | 'stopped'; simulated?: boolean; startedAt: string; endedAt?: string; billedMinutes: number; cost: number; ratePerHour: number; stopReason?: string }
 export interface Notice { id: string; kind: 'breach' | 'inactivity' | 'session' | 'render' | 'credit' | 'grievance' | 'payment'; title: string; body: string; at: string; read: boolean }
 export interface Status { balance: number; minutesLeft: number; lowCredit: boolean; session: Session | null; lastStopped: Session | null; rendering: string; unread: number; alerts: Notice[] }
 export interface Render { id: string; projectId: string; project: string; name: string; frames: number; done: number; state: 'queued' | 'rendering' | 'done' | 'failed' | 'cancelled'; cost: number; error?: string; createdAt: string }
 export interface Txn { id: string; at: string; what: string; amount: number; balanceAfter: number; simulated?: boolean }
 export interface DriveEntry { name: string; path: string; isFolder: boolean; size: number; modifiedAt: string }
 export interface SearchHit { kind: 'Project' | 'Version' | 'Render' | 'File' | 'Folder'; title: string; sub: string; projectId?: string; path?: string }
-export interface Order { id: string; amount: number; method: string; status: 'created' | 'paid' | 'failed'; simulated?: boolean }
+export interface Order { id: string; amount: number; method: string; status: 'created' | 'paid' | 'failed'; simulated?: boolean; provider?: string; checkoutUrl?: string }
 export type Settings = Record<string, boolean | string | number>;
 
 /** What the Electron shell offers (electron/preload.cjs). Absent in a plain browser. */
@@ -66,5 +66,7 @@ export interface Desktop {
   onStopRequest(fn: () => void): () => void;
   setStartWithWindows(on: boolean): void;
   setOverlay(on: boolean): void;
+  openGoogleAuth(url: string): Promise<void>;
+  openCashfreeCheckout(url: string): Promise<void>;
 }
 export const desktop = (window as unknown as { cura?: Desktop }).cura;

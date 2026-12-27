@@ -27,6 +27,7 @@ export default function App() {
   const [booting, setBooting] = useState(!!getToken());
   const [status, setStatus] = useState<Status | null>(null);
   const [apps, setApps] = useState<CloudApp[]>([]);
+  const [health, setHealth] = useState<{gpu:string;gpuSimulated:boolean;launchAvailable:boolean;launchBlockReason:string|null;storage:string;payments:string;rendersAvailable:boolean} | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [page, setPage] = useState<Page>('home');
   const [sel, setSel] = useState<string | null>(null);
@@ -72,6 +73,7 @@ export default function App() {
   // Sign-in restore
   useEffect(() => {
     api<CloudApp[]>('GET', '/apps').then(setApps).catch(() => {});
+    api<NonNullable<typeof health>>('GET', '/health').then(setHealth).catch(() => {});
     if (!getToken()) return;
     api<{ user: User; settings: Settings }>('GET', '/me')
       .then((r) => { setUser(r.user); setSettings(r.settings); })
@@ -114,7 +116,7 @@ export default function App() {
   const start = useCallback(async (appId: string, projectId: string | null) => {
     try {
       await api('POST', '/sessions', { appId, projectId });
-      toast(`${apps.find((a) => a.id === appId)?.name ?? appId} is starting on a cloud GPU. It opens in its own window.`);
+      toast(`${apps.find((a) => a.id === appId)?.name ?? appId}: simulated session only. No live GPU or app window was started.`);
       await refresh();
     } catch (e) {
       const err = e as ApiError;
@@ -132,6 +134,8 @@ export default function App() {
       open: setDialog,
       async launch(appId, projectId = null) {
         const a = apps.find((x) => x.id === appId);
+        if (health?.launchAvailable === false) return toast(health.launchBlockReason || 'Live app launch is not yet verified.', true);
+        if (!a || a.status !== 'available') return toast('This application is not yet available.', true);
         const cur = status?.session;
         if (cur) {
           if (cur.appId === appId && (projectId === null || cur.projectId === projectId)) return c.showWindow();
@@ -145,7 +149,7 @@ export default function App() {
         await api('POST', `/sessions/${status.session.id}/stop`).catch((e) => toast(e.message, true));
         await refresh();
       },
-      showWindow: () => toast(`The ${status?.session?.app ?? 'app'} window comes to the front here once real cloud GPUs are connected. This session is simulated.`),
+      showWindow: () => toast(status?.session?.simulated !== false ? 'Simulated session. No remote application window exists yet.' : 'Remote streaming is not yet configured.', true),
       notifyMe: (appId) => {
         const k = 'cura.notify.' + appId;
         localStorage.setItem(k, '1');
@@ -155,7 +159,7 @@ export default function App() {
       signOut: () => { api('POST', '/auth/logout').catch(() => {}); setToken(null); setUser(null); setPage('home'); setPanel(null); }
     };
     return c;
-  }, [user, settings, status, apps, projects, page, sel, refresh, toast, start]);
+  }, [user, settings, status, apps, projects, page, sel, refresh, toast, start, health]);
 
   // Tray menu "Stop session".
   const stopRef = useRef(ctx?.stop);
@@ -174,7 +178,7 @@ export default function App() {
     <CuraCtx.Provider value={ctx}>
       <div className="app">
         <header className="nav" style={{ ['--nav-solid' as string]: heroPage ? navP : 1 }}>
-          <button aria-label="Cura home" className="logo" onClick={() => ctx.go('home')}>cura<i /></button>
+          <button aria-label="Reanderly home" className="logo" onClick={() => ctx.go('home')}>reanderly<i /></button>
           <nav aria-label="Main">
             {NAV.map(([label, p]) => <button key={p} className="nav-link" aria-current={curNav === p ? 'page' : undefined} onClick={() => ctx.go(p)}>{label}</button>)}
           </nav>
@@ -194,6 +198,10 @@ export default function App() {
         </header>
 
         <AlertBanner />
+        {health && <div role="status" style={{position:'relative',zIndex:1,margin:'76px auto 0',padding:'8px 18px',maxWidth:1200,fontSize:13,color:'var(--text)',background:'rgba(0,0,0,.65)',borderRadius:8}}>
+          {health.gpuSimulated ? 'Demo — GPU sessions and renders are simulated.' : 'IBEE pilot — live GPU launch is blocked until streaming and cleanup are verified.'}
+          {' · Storage: ' + (health.storage === 'local' ? 'local disk' : health.storage) + ' · Payments: ' + (health.payments === 'cashfree_sandbox' ? 'sandbox' : health.payments)}
+        </div>}
 
         {page === 'home' && <Home />}
         {page === 'projects' && <Projects />}
@@ -206,12 +214,12 @@ export default function App() {
         {s && (
           <div className={`runbar${lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES ? ' warn' : ''}`} role="status">
             <span className="dot-live" />
-            <span style={{ fontSize: 14, fontWeight: 600 }}>{s.app}{s.project ? ' · ' + s.project : ''}{s.state === 'starting' ? ' · starting…' : ''}</span>
+            <span style={{ fontSize: 14, fontWeight: 600 }}>{s.app}{s.project ? ' · ' + s.project : ''}{s.state === 'starting' ? ' · starting…' : s.state === 'cleanup_pending' ? ' · cleanup pending' : s.state === 'stopping' ? ' · stopping…' : s.simulated !== false ? ' · simulated' : ''}</span>
             <span className="mono muted" style={{ fontSize: 12.5 }}>{clock(s.startedAt)} · {rupees(s.cost)} · ₹{s.ratePerHour / 100}/h</span>
-            {lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES && <span className="runbar-warn">About {lowLeft} min of credit left. The session stops at ₹0; your work is saved.</span>}
+            {lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES && <span className="runbar-warn">About {lowLeft} min of credit left. The session stops at ₹0; save files first.</span>}
             <span className="spacer" />
             {lowLeft !== null && lowLeft <= MIN_LAUNCH_MINUTES && <button className="btn glass primary sm" onClick={() => setDialog({ kind: 'credits' })}>Add credits</button>}
-            <button className="btn glass sm" onClick={ctx.showWindow}>{Icon.window}Show window</button>
+            <button className="btn glass sm" onClick={ctx.showWindow} disabled={s.state !== 'running'}>{Icon.window}Show window</button>
             <button className="btn glass sm" onClick={ctx.stop}>{Icon.stop}Stop</button>
           </div>
         )}
@@ -226,7 +234,7 @@ export default function App() {
           onConfirm={async () => {
             const d = dialog;
             setDialog(null);
-            await api('POST', `/sessions/${s.id}/stop`).catch(() => {});
+            try { await api('POST', `/sessions/${s.id}/stop`); } catch (error) { toast((error as Error).message, true); await refresh(); return; }
             lastStopRef.current = s.id; // stopped by the person: no "stopped" dialog
             const bal = (await api<Status>('GET', '/status')).balance;
             if (bal < (rateOf(d.appId) * MIN_LAUNCH_MINUTES) / 60) { await refresh(); return setDialog({ kind: 'lowCredit', appId: d.appId }); }

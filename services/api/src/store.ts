@@ -17,23 +17,27 @@ export const token = () => randomBytes(24).toString('hex');
 export const now = () => new Date().toISOString();
 
 export function emptyDb(): Db {
-  return { users: [], tokens: {}, consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [], notices: [], orders: [], processedPayments: [], otps: [], breaches: [] };
+  return { users: [], tokens: {}, tokenExpiresAt: {}, policyAcknowledgements: [], consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [], notices: [], orders: [], processedPayments: [], otps: [], breaches: [] };
 }
 
-/** A tiny JSON-file store. Good enough for a local mock; swap for Postgres later. */
+/** Single-process local demo/pilot store. Not a hosted multi-worker production database. */
 export class Store {
   db: Db;
   constructor(private file: string | null) {
     this.db = emptyDb();
     if (file && existsSync(file)) {
-      try { this.db = { ...emptyDb(), ...JSON.parse(readFileSync(file, 'utf8')) }; } catch { /* corrupt file: start fresh */ }
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users) || !Array.isArray(parsed.sessions) || typeof parsed.tokens !== 'object' || !parsed.tokens) throw new Error('Invalid database');
+        this.db = { ...emptyDb(), ...parsed };
+      } catch { throw new Error('Local database could not be read. Recover the original file before restarting; no data was overwritten.'); }
     }
   }
   save() {
     if (!this.file) return;
-    mkdirSync(dirname(this.file), { recursive: true });
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = this.file + '.tmp';
-    writeFileSync(tmp, JSON.stringify(this.db, null, 2));
+    writeFileSync(tmp, JSON.stringify(this.db, null, 2), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
 }

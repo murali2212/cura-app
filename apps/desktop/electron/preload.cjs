@@ -15,5 +15,7 @@ contextBridge.exposeInMainWorld('cura', {
     return () => ipcRenderer.removeListener('cura:stop', h);
   },
   setStartWithWindows: (on) => ipcRenderer.send('cura:boot', !!on),
-  setOverlay: (on) => ipcRenderer.send('cura:overlay', !!on)
+  setOverlay: (on) => ipcRenderer.send('cura:overlay', !!on),
+  openGoogleAuth: (url) => ipcRenderer.invoke('cura:google-auth', url),
+  openCashfreeCheckout: (url) => ipcRenderer.invoke('cura:cashfree-checkout', url)
 });

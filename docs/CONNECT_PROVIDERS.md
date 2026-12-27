@@ -1,5 +1,7 @@
 # Connecting real providers
 
+**Updated demo configuration:** see [DEMO-SETUP.md](DEMO-SETUP.md), [GOOGLE_AUTH.md](GOOGLE_AUTH.md), [IBEE-PILOT.md](IBEE-PILOT.md) and [POLICY-REGISTER.md](POLICY-REGISTER.md). The table below is historical planning, not current provider or legal status.
+
 Everything that touches money, machines or email sits behind an interface in
 `services/api/src/providers/`. Today each one has a mock. To go live, write an
 adapter for the real service and pick it in `services/api/src/index.ts`. Routes
