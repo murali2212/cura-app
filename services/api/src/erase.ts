@@ -38,13 +38,16 @@ export async function eraseUser(store: Store, engine: Engine, storage: StoragePr
 }
 
 /** Purpose ends when an account is unused for 3 years: warn 48 h before, then erase (DPDP s.8(7)). */
-export async function sweepInactive(store: Store, engine: Engine, storage: StorageProvider, email: EmailProvider, at = new Date()) {
+export async function sweepInactive(
+  store: Store, engine: Engine, storage: StorageProvider, email: EmailProvider, at = new Date(),
+  erase = (userId: string, reason: string) => eraseUser(store, engine, storage, userId, reason)
+) {
   const limit = INACTIVE_DAYS * 86400000;
   const warnAt = limit - 48 * 3600000;
   let warned = 0, erased = 0;
   for (const u of [...store.db.users]) {
     const idle = at.getTime() - new Date(u.lastActiveAt || u.createdAt).getTime();
-    if (idle >= limit && u.inactivityWarnedAt && at.getTime() - new Date(u.inactivityWarnedAt).getTime() >= 48 * 3600000) { await eraseUser(store, engine, storage, u.id, 'inactive 3 years'); erased++; }
+    if (idle >= limit && u.inactivityWarnedAt && at.getTime() - new Date(u.inactivityWarnedAt).getTime() >= 48 * 3600000) { await erase(u.id, 'inactive 3 years'); erased++; }
     else if (idle >= warnAt && !u.inactivityWarnedAt) {
       u.inactivityWarnedAt = at.toISOString();
       email.send(u.email, 'Your Cura account will be deleted in 48 hours', 'You have not used Cura for almost 3 years. Sign in within 48 hours to keep your account, files and credit. Otherwise we delete them, as our privacy notice says.');

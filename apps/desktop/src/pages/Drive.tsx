@@ -73,7 +73,7 @@ export default function Drive() {
         </Block>
         {uploads.length > 0 && (
           <Block title="Transfers">
-            <Table cols="minmax(0, 1fr) 240px 140px" head={['File', 'Progress', 'Status']} rows={uploads.slice(0, 8).map((u, i) => ({ key: u.name + i, cells: [<Strong t={u.name} />, <PBar pct={u.state === 'Uploading' ? 50 : 100} live={u.state === 'Uploading'} />, <span className={`chip ${u.state === 'Uploaded' ? 'ok' : u.state === 'Failed' ? 'bad' : 'live'}`}>{u.state}</span>] }))} />
+            <Table cols="minmax(0, 1fr) 140px" head={['File', 'Status']} rows={uploads.slice(0, 8).map((u, i) => ({ key: u.name + i, cells: [<Strong t={u.name} />, <span className={`chip ${u.state === 'Uploaded' ? 'ok' : u.state === 'Failed' ? 'bad' : 'live'}`}>{u.state}</span>] }))} />
           </Block>
         )}
       </div>

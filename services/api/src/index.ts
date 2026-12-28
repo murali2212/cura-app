@@ -51,24 +51,34 @@ const gpu = makeGpuProvider();
 if (mode === 'demo' && gpu.simulated === false) throw new Error('IBEE preflight belongs in isolated pilot mode.');
 const email = new OutboxEmail(dataDir + 'outbox.log');
 const store = new Store(dataDir + 'db.json');
-const { app, engine } = createApp({ store, gpu, storage, email, payments, authMode, googleAuth, devCodes: mode === 'demo' && authMode === 'demo' });
+const { app, engine, eraseAccount } = createApp({ store, gpu, storage, email, payments, authMode, googleAuth, devCodes: mode === 'demo' && authMode === 'demo' });
 
-// Prevent overlapping async billing/cleanup ticks.
-let ticking = false;
-setInterval(async () => {
-  if (ticking) return;
-  ticking = true;
-  try { await engine.advance(1); }
-  catch { console.error('[reanderly] session reconciliation tick failed'); }
-  finally { ticking = false; }
-}, 60000 / simSpeed);
-
-// Restricted local prototype only; public multi-user retention and email delivery are not yet approved.
-const sweep = () => sweepInactive(store, engine, storage, email).catch(() => console.error('[reanderly] inactivity sweep failed'));
-if (mode === 'demo') {
-  sweep();
-  setInterval(sweep, 6 * 3600 * 1000);
-}
-app.listen(port, '127.0.0.1', () => {
+const server = app.listen(port, '127.0.0.1', () => {
   console.log(`[reanderly] API http://127.0.0.1:${port} mode=${mode} storage=${storage.name} gpu=${gpu.name} payments=${payments.name} auth=${authMode} email=outbox`);
+
+  // Prevent overlapping async billing and cleanup ticks.
+  let ticking = false;
+  setInterval(async () => {
+    if (ticking) return;
+    ticking = true;
+    try { store.assertAvailable(); await engine.advance(1); }
+    catch { console.error('[reanderly] session reconciliation tick failed'); }
+    finally { ticking = false; }
+  }, 60000 / simSpeed);
+
+  if (mode === 'demo') {
+    const sweep = () => {
+      if (ticking) return;
+      try { store.assertAvailable(); }
+      catch { return; }
+      void sweepInactive(store, engine, storage, email, new Date(), eraseAccount).catch(() => console.error('[reanderly] inactivity sweep failed'));
+    };
+    sweep();
+    setInterval(sweep, 6 * 3600 * 1000);
+  }
+});
+server.on('error', (error: NodeJS.ErrnoException) => {
+  console.error(`[reanderly] API could not bind to 127.0.0.1:${port} (${error.code || error.name})`);
+  store.close();
+  process.exitCode = 1;
 });

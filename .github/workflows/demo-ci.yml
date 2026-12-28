@@ -19,8 +19,33 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=high
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
       - run: node --check apps/desktop/electron/main.cjs
       - run: node --check apps/desktop/electron/preload.cjs
+
+      - name: Smoke test the Windows Electron renderer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:REANDERLY_SMOKE_PROFILE = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "reanderly-electron-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).FullName
+          $api = Start-Process node -ArgumentList @('services/api/dist/index.js') -WindowStyle Hidden -PassThru
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              if ($api.HasExited) { throw 'The demo API exited before startup.' }
+              try {
+                $ready = (Invoke-RestMethod 'http://127.0.0.1:8787/health' -TimeoutSec 2).ok
+                if ($ready) { break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (!$ready) { throw 'The demo API did not become ready.' }
+            npm.cmd run test:electron -w apps/desktop
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (!$api.HasExited) { Stop-Process -Id $api.Id }
+          }

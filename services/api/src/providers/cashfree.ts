@@ -51,10 +51,14 @@ export class CashfreeSandboxPayments implements PaymentProvider {
     return await result.json() as LinkResponse;
   }
 
+  orderIdForRequest(amount: number, receipt: string, requestId: string) {
+    return 'reanderly-' + stableUuid([receipt, requestId, amount].join('\0'));
+  }
+
   async createOrder(amount: number, receipt: string, requestId?: string) {
     if (!Number.isSafeInteger(amount) || amount <= 0 || !requestId || !/^[0-9a-f-]{36}$/i.test(requestId)) throw new Error('Invalid sandbox payment request');
-    const key = stableUuid(`${receipt}\0${requestId}\0${amount}`);
-    const linkId = 'reanderly-' + key;
+    const linkId = this.orderIdForRequest(amount, receipt, requestId);
+    const key = linkId.slice('reanderly-'.length);
     const link = await this.call('/links', {
       method: 'POST',
       headers: { 'x-idempotency-key': key },

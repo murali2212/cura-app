@@ -7,19 +7,34 @@ const AMOUNTS = [20000, 50000, 100000, 200000];
 const METHODS = ['UPI', 'Card', 'Net banking'];
 
 export function CreditsDialog({ onClose }: { onClose: () => void }) {
-  const { status, refresh, toast } = useCura();
+  const { user, status, refresh, toast } = useCura();
   const [amt, setAmt] = useState(1);
   const [method, setMethod] = useState(0);
   const [busy, setBusy] = useState(false);
   const [order, setOrder] = useState<Order | null>(null);
   const [paymentMode, setPaymentMode] = useState<{provider: string; enabled: boolean} | null>(null);
-  const requestRef = useRef(crypto.randomUUID());
+  const creating = useRef(false);
   useEffect(() => { api<{provider:string; enabled:boolean}>('GET', '/payments/options').then(setPaymentMode).catch(() => setPaymentMode({provider:'unavailable', enabled:false})); }, []);
   const bal = status?.balance ?? 0;
   const start = async () => {
+    if (creating.current) return;
+    const amount = AMOUNTS[amt];
+    const paymentMethod = METHODS[method];
+    const storageKey = ['reanderly.checkout', user.id, amount, paymentMethod].join('.');
+    const sandbox = paymentMode?.provider === 'cashfree_sandbox';
+    creating.current = true;
     setBusy(true);
-    try { setOrder(await api<Order>('POST', '/payments/orders', { amount: AMOUNTS[amt], method: METHODS[method], requestId: requestRef.current })); }
-    catch (e) { toast((e as ApiError).message, true); } finally { setBusy(false); }
+    try {
+      const requestId = (sandbox ? localStorage.getItem(storageKey) : null) || crypto.randomUUID();
+      if (sandbox) localStorage.setItem(storageKey, requestId);
+      setOrder(await api<Order>('POST', '/payments/orders', { amount, method: paymentMethod, requestId }));
+      if (sandbox) localStorage.removeItem(storageKey);
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      creating.current = false;
+      setBusy(false);
+    }
   };
   // Stand-in for the payment provider's page. The server only credits a verified, signed payment event.
   const simulate = async (outcome: 'success' | 'fail') => {
@@ -70,7 +85,7 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
       </>}
       {order.status === 'failed' && <>
         <div className="callout err">The payment didn’t go through. No money was taken and no credits were added.</div>
-        <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Close</button><button className="btn glass primary" onClick={() => { requestRef.current = crypto.randomUUID(); setOrder(null); }}>Try again</button></div>
+        <div className="dialog-foot"><span className="spacer" /><button className="btn glass" onClick={onClose}>Close</button><button className="btn glass primary" onClick={() => setOrder(null)}>Try again</button></div>
       </>}
     </Modal>
   );
@@ -80,7 +95,7 @@ export function CreditsDialog({ onClose }: { onClose: () => void }) {
         {AMOUNTS.map((v, i) => {
           const min = Math.floor(v / 100);
           return (
-            <button key={v} className={`amount${amt === i ? ' on' : ''}`} onClick={() => { requestRef.current = crypto.randomUUID(); setAmt(i); }} aria-pressed={amt === i}>
+            <button key={v} className={`amount${amt === i ? ' on' : ''}`} onClick={() => setAmt(i)} aria-pressed={amt === i}>
               <strong>{rupees(v, false)}</strong><span>≈ {Math.floor(min / 60)} h {min % 60} m of Blender</span>
             </button>
           );

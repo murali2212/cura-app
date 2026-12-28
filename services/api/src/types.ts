@@ -13,6 +13,7 @@ export interface User {
   createdAt: string;
   lastActiveAt: string;
   inactivityWarnedAt?: string;
+  erasureRequestedAt?: string;
   lang?: 'en' | 'hi';
   nominee?: { name: string; email: string; relation: string; at: string };
 }
@@ -66,6 +67,7 @@ export interface Session {
   appId: string;
   projectId: string | null;
   machineId: string;
+  requestId?: string;
   ratePerHour: Paise;
   startedAt: string;
   billedMinutes: number;

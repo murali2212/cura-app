@@ -11,7 +11,7 @@ import type { GoogleAuth, GoogleIntent } from './providers/google-auth.ts';
 import { MockPayments, type PaymentEvent, type PaymentProvider } from './providers/payments.ts';
 import { cleanPath, type StorageProvider } from './providers/storage.ts';
 import { removeSample, seedSample } from './seed.ts';
-import { APPS, Store, id, now, token } from './store.ts';
+import { APPS, Store, StoreUnavailable, id, now, token } from './store.ts';
 import type { ConsentPurpose, Project, User } from './types.ts';
 
 const DEFAULT_SETTINGS = {
@@ -25,10 +25,9 @@ const TOPUPS = [20000, 50000, 100000, 200000];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const codeHash = (c: string) => createHash('sha256').update(c).digest('hex');
 
-type Authed = Request & { user: User };
-const wrap = (fn: (req: Authed, res: Response) => Promise<unknown> | unknown) =>
-  (req: Request, res: Response, next: NextFunction) => Promise.resolve(fn(req as Authed, res)).catch(next);
+const sessionKey = (value: string) => createHash('sha256').update(value).digest('hex');
 
+type Authed = Request & { user: User };
 export interface AppOptions {
   store: Store;
   gpu: GpuProvider;
@@ -48,7 +47,59 @@ export function createApp(opts: AppOptions) {
   const engine = new Engine(store, gpu);
   const db = store.db;
   const app = express();
+  const requests = new Map<string, Set<Promise<void>>>();
+  const erasures = new Map<string, Promise<void>>();
+  const eraseAccount = (userId: string, reason: string) => {
+    const running = erasures.get(userId);
+    if (running) return running;
+    const user = db.users.find(u => u.id === userId);
+    if (!user) return Promise.resolve();
+    if (!user.erasureRequestedAt) {
+      user.erasureRequestedAt = now();
+      store.save();
+    }
+    const task = Promise.all(requests.get(userId) ?? []).then(() => {
+      store.assertAvailable();
+      return eraseUser(store, engine, storage, userId, reason);
+    }).finally(() => erasures.delete(userId));
+    erasures.set(userId, task);
+    return task;
+  };
+
+  const wrap = (fn: (req: Authed, res: Response) => Promise<unknown> | unknown, allowDuringErasure = false) =>
+    async (req: Request, res: Response, next: NextFunction) => {
+      const authed = req as Authed;
+      const user = authed.user;
+      let release: (() => void) | undefined;
+      try {
+        store.assertAvailable();
+        if (user && !allowDuringErasure) {
+          if (user.erasureRequestedAt || !db.users.includes(user)) {
+            return res.status(409).json({ error: 'Account deletion is pending.', code: 'erasure_pending' });
+          }
+          let active = requests.get(user.id);
+          if (!active) requests.set(user.id, active = new Set());
+          let resolveOperation!: () => void;
+          const operation = new Promise<void>(resolve => { resolveOperation = resolve; });
+          active.add(operation);
+          release = () => {
+            active.delete(operation);
+            if (!active.size) requests.delete(user.id);
+            resolveOperation();
+          };
+        }
+        await fn(authed, res);
+      } catch (error) {
+        next(error);
+      } finally {
+        release?.();
+      }
+    };
   app.use(cors({ origin: [/^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/, 'null'] }));
+  app.use((_req, _res, next) => {
+    store.assertAvailable();
+    next();
+  });
   app.post('/payments/webhook', express.text({ type: '*/*', limit: '64kb' }), wrap(async (req, res) => {
     // Only the explicit mock uses this synthetic webhook format. Sandbox links are reconciled by authenticated API read-back.
     if (!(payments instanceof MockPayments)) return res.status(404).json({ error: 'Webhook not enabled' });
@@ -59,27 +110,44 @@ export function createApp(opts: AppOptions) {
     applyPayment(event);
     res.json({ ok: true });
   }));
-  app.use(express.json({ limit: '1mb' }));
+  const parseJson = express.json({ limit: '1mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'PUT' && /^\/drive\/file\/?$/i.test(req.path)) return next();
+    return parseJson(req, res, next);
+  });
 
   const authMode = opts.authMode ?? 'demo';
   const google = opts.googleAuth;
   const latestConsent = (userId: string, purpose: ConsentPurpose) => db.consents.find((c) => c.userId === userId && c.purpose === purpose);
   const issue = (userId: string) => {
     const t = token();
-    db.tokens[t] = userId;
-    (db.tokenExpiresAt ??= {})[t] = new Date(Date.now() + 12 * 3600_000).toISOString();
+    const key = sessionKey(t);
+    db.tokens[key] = userId;
+    (db.tokenExpiresAt ??= {})[key] = new Date(Date.now() + 12 * 3600_000).toISOString();
     return t;
   };
   const authedUser = (req: Request) => {
     const t = req.header('authorization')?.match(/^Bearer ([a-f0-9]{48})$/)?.[1];
-    if (!t || !Object.hasOwn(db.tokens, t)) return undefined;
-    const expiry = db.tokenExpiresAt?.[t];
-    const user = db.users.find(u => u.id === db.tokens[t]);
+    if (!t) return undefined;
+    const hash = sessionKey(t);
+    const key = Object.hasOwn(db.tokens, hash) ? hash : t;
+    if (!Object.hasOwn(db.tokens, key)) return undefined;
+    const expiry = db.tokenExpiresAt?.[key];
+    const user = db.users.find(u => u.id === db.tokens[key]);
     if ((expiry && (!Number.isFinite(Date.parse(expiry)) || Date.parse(expiry) <= Date.now())) || (authMode === 'google' && (!expiry || !user?.googleSub))) {
-      delete db.tokens[t];
-      if (db.tokenExpiresAt) delete db.tokenExpiresAt[t];
+      delete db.tokens[key];
+      if (db.tokenExpiresAt) delete db.tokenExpiresAt[key];
       store.save();
       return undefined;
+    }
+    if (key === t) {
+      db.tokens[hash] = db.tokens[t];
+      delete db.tokens[t];
+      if (db.tokenExpiresAt && expiry) {
+        db.tokenExpiresAt[hash] = expiry;
+        delete db.tokenExpiresAt[t];
+      }
+      store.save();
     }
     return user;
   };
@@ -251,6 +319,7 @@ export function createApp(opts: AppOptions) {
 
   // ---- signed in --------------------------------------------------------
   app.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
     const user = authedUser(req);
     if (!user) return res.status(401).json({ error: 'Please sign in.' });
     if (Date.now() - new Date(user.lastActiveAt || 0).getTime() > 3600000) { user.lastActiveAt = now(); user.inactivityWarnedAt = undefined; store.save(); }
@@ -259,14 +328,14 @@ export function createApp(opts: AppOptions) {
   });
 
   app.post('/auth/logout', wrap((req, res) => {
-    const t = req.header('authorization')!.replace(/^Bearer /, '');
-    delete db.tokens[t];
-    if (db.tokenExpiresAt) delete db.tokenExpiresAt[t];
+    const key = sessionKey(req.header('authorization')!.slice('Bearer '.length));
+    delete db.tokens[key];
+    if (db.tokenExpiresAt) delete db.tokenExpiresAt[key];
     store.save();
     res.json({ ok: true });
-  }));
+  }, true));
 
-  app.get('/me', wrap((req, res) => res.json({ user: req.user, balance: engine.balance(req.user.id), settings: db.settings[req.user.id] })));
+  app.get('/me', wrap((req, res) => res.json({ user: req.user, balance: engine.balance(req.user.id), settings: db.settings[req.user.id] }), true));
 
   app.patch('/me', wrap((req, res) => {
     const { name, lang } = req.body || {};
@@ -406,8 +475,13 @@ export function createApp(opts: AppOptions) {
 
   // ---- sessions ---------------------------------------------------------
   app.post('/sessions', wrap(async (req, res) => {
+    const { requestId, projectId = null } = req.body ?? {};
+    if ((requestId !== undefined && (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))) ||
+        (projectId !== null && typeof projectId !== 'string')) {
+      return res.status(400).json({ error: 'Invalid run request.' });
+    }
     try {
-      const s = await engine.launch(req.user.id, String(req.body?.appId), req.body?.projectId ?? null);
+      const s = await engine.launch(req.user.id, String(req.body?.appId), projectId, requestId);
       res.status(201).json(s);
     } catch (e) {
       if (e instanceof LaunchError) return res.status(409).json({ error: e.message, code: e.code });
@@ -464,7 +538,9 @@ export function createApp(opts: AppOptions) {
     await storage.mkdir(req.user.id, path);
     res.status(201).json({ ok: true });
   }));
-  app.put('/drive/file', express.raw({ type: '*/*', limit: '200mb' }), wrap(async (req, res) => {
+  app.put('/drive/file', express.raw({ type: 'application/octet-stream', limit: '200mb' }), wrap(async (req, res) => {
+    const contentType = req.header('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    if (contentType !== 'application/octet-stream') return res.status(415).json({ error: 'Upload must use application/octet-stream.' });
     const path = cleanPath(String(req.query.path || ''));
     if (!path) return res.status(400).json({ error: 'File name needed.' });
     const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -486,6 +562,7 @@ export function createApp(opts: AppOptions) {
 
   // ---- wallet & payments ----------------------------------------------------
   app.get('/wallet', wrap((req, res) => res.json({ balance: engine.balance(req.user.id), txns: db.txns.filter((t) => t.userId === req.user.id).slice(0, 200) })));
+  const pendingOrders = new Map<string, ReturnType<PaymentProvider['createOrder']>>();
   app.get('/payments/options', wrap((_req, res) => res.json({ provider: payments.name, simulated: payments.simulated, enabled: payments.name !== 'disabled' })));
   app.post('/payments/orders', wrap(async (req, res) => {
     if (payments.name === 'disabled') return res.status(503).json({ error: 'Payments are disabled in this pilot.' });
@@ -495,9 +572,39 @@ export function createApp(opts: AppOptions) {
     const method = ['UPI', 'Card', 'Net banking'].includes(req.body?.method) ? req.body.method : 'UPI';
     const requestId = req.body?.requestId;
     if (payments.name === 'cashfree_sandbox' && (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId))) return res.status(400).json({ error: 'A unique checkout request ID is required.' });
+    const intentId = payments.orderIdForRequest?.(amount, req.user.id, requestId);
+    let intent = intentId ? db.orders.find(order => order.id === intentId) : undefined;
+    if (intent && (intent.userId !== req.user.id || intent.amount !== amount || intent.provider !== payments.name)) {
+      return res.status(409).json({ error: 'Order conflict.' });
+    }
+    if (intent?.checkoutUrl) return res.json({ ...intent, simulated: payments.simulated });
+    if (intentId && !intent) {
+      intent = { id: intentId, provider: payments.name, userId: req.user.id, amount, method, status: 'created', createdAt: now() };
+      db.orders.push(intent);
+      store.save();
+    }
     let created: Awaited<ReturnType<PaymentProvider['createOrder']>>;
-    try { created = await payments.createOrder(amount, req.user.id, requestId); } catch { return res.status(503).json({ error: 'Payment provider could not create a sandbox order. Try again with the same request.' }); }
+    try {
+      let pending = intentId ? pendingOrders.get(intentId) : undefined;
+      if (!pending) {
+        pending = payments.createOrder(amount, req.user.id, requestId);
+        if (intentId) pendingOrders.set(intentId, pending);
+      }
+      created = await pending;
+    } catch {
+      return res.status(503).json({ error: 'Payment provider could not create a sandbox order. Try again with the same request.' });
+    } finally {
+      if (intentId) pendingOrders.delete(intentId);
+    }
     const { providerOrderId, checkoutUrl } = created;
+    if (intent) {
+      if (providerOrderId !== intent.id || !checkoutUrl || !db.orders.includes(intent)) {
+        return res.status(409).json({ error: 'Order conflict.' });
+      }
+      intent.checkoutUrl = checkoutUrl;
+      store.save();
+      return res.status(201).json({ ...intent, simulated: payments.simulated });
+    }
     const existing = db.orders.find(x => x.id === providerOrderId);
     if (existing) {
       if (existing.userId !== req.user.id || existing.amount !== amount || existing.provider !== payments.name) return res.status(409).json({ error: 'Order conflict.' });
@@ -569,6 +676,12 @@ export function createApp(opts: AppOptions) {
   app.get('/privacy/export', wrap(async (req, res) => {
     const uid = req.user.id;
     const n = notice(req.user.lang === 'hi' ? 'hi' : 'en');
+    let cloudDriveFiles;
+    try {
+      cloudDriveFiles = await storage.walk(uid);
+    } catch {
+      return res.status(503).json({ error: 'Cloud Drive could not be listed. Retry the export later.', code: 'storage_unavailable' });
+    }
     res.setHeader('content-disposition', 'attachment; filename="cura-my-data.json"');
     res.json({
       exportedAt: now(),
@@ -578,23 +691,26 @@ export function createApp(opts: AppOptions) {
       transactions: db.txns.filter((t) => t.userId === uid), payments: db.orders.filter((o) => o.userId === uid),
       projects: db.projects.filter((p) => p.userId === uid), sessions: db.sessions.filter((s) => s.userId === uid),
       renders: db.renders.filter((r) => r.userId === uid), complaints: db.grievances.filter((g) => g.userId === uid),
-      notifications: db.notices.filter((x) => x.userId === uid), cloudDriveFiles: await storage.walk(uid).catch(() => [])
+      notifications: db.notices.filter((x) => x.userId === uid), cloudDriveFiles
     });
   }));
   app.delete('/me', wrap(async (req, res) => {
     if (String(req.body?.confirm || '') !== req.user.email) return res.status(400).json({ error: 'Type your email to confirm.' });
-    await eraseUser(store, engine, storage, req.user.id, 'user request');
+    await eraseAccount(req.user.id, 'user request');
     res.json({ ok: true });
-  }));
+  }, true));
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof StoreUnavailable) return res.status(503).set('Cache-Control', 'no-store').json({ error: 'Local database is unavailable.', code: 'storage_unavailable' });
     if (err instanceof LaunchError) return res.status(409).json({ error: err.message, code: err.code });
     if (err.message === 'bad path' || err.message === 'bad user') return res.status(400).json({ error: 'Invalid path.' });
+    if ((err as Error & { type?: string }).type === 'entity.too.large') return res.status(413).json({ error: 'Request is too large.' });
+    if ((err as Error & { type?: string }).type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid request body.' });
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return res.status(404).json({ error: 'Not found' });
     // Avoid logging provider response bodies, tokens or personal data.
     console.error('[reanderly] Request failed', err.name);
     res.status(500).json({ error: 'Something went wrong.' });
   });
 
-  return { app, engine, payments };
+  return { app, engine, payments, eraseAccount };
 }

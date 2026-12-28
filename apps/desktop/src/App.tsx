@@ -25,6 +25,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Settings>({});
   const [booting, setBooting] = useState(!!getToken());
+  const [reconnecting, setReconnecting] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
   const [apps, setApps] = useState<CloudApp[]>([]);
   const [health, setHealth] = useState<{gpu:string;gpuSimulated:boolean;launchAvailable:boolean;launchBlockReason:string|null;storage:string;payments:string;rendersAvailable:boolean} | null>(null);
@@ -56,7 +57,10 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const token = getToken();
+    if (!token) return;
     const [st, ps] = await Promise.all([api<Status>('GET', '/status'), api<Project[]>('GET', '/projects')]);
+    if (getToken() !== token) return;
     setStatus(st);
     setProjects(ps);
     // Explain once, in a dialog, when a session stopped on its own.
@@ -66,25 +70,63 @@ export default function App() {
     // Heartbeat: tells the server Cura is still connected and how long the person has been idle.
     if (st.session && st.session.state !== 'stopped') {
       const idle = desktop ? await desktop.idleSeconds().catch(() => 0) : Math.floor((Date.now() - lastInput) / 1000);
-      api('POST', `/sessions/${st.session.id}/heartbeat`, { idleSeconds: idle }).catch(() => {});
+      if (getToken() === token) api('POST', `/sessions/${st.session.id}/heartbeat`, { idleSeconds: idle }).catch(() => {});
     }
   }, []);
 
-  // Sign-in restore
+  // Restore an existing session once the local API is reachable.
   useEffect(() => {
-    api<CloudApp[]>('GET', '/apps').then(setApps).catch(() => {});
-    api<NonNullable<typeof health>>('GET', '/health').then(setHealth).catch(() => {});
-    if (!getToken()) return;
-    api<{ user: User; settings: Settings }>('GET', '/me')
-      .then((r) => { setUser(r.user); setSettings(r.settings); })
-      .catch(() => setToken(null))
-      .finally(() => setBooting(false));
+    const loadCatalog = () => {
+      api<CloudApp[]>('GET', '/apps').then(setApps).catch(() => {});
+      api<NonNullable<typeof health>>('GET', '/health').then(setHealth).catch(() => {});
+    };
+    const token = getToken();
+    if (!token) {
+      loadCatalog();
+      return;
+    }
+    let active = true;
+    let retry: number | undefined;
+    const restore = async () => {
+      try {
+        const result = await api<{ user: User; settings: Settings }>('GET', '/me', undefined, AbortSignal.timeout(10_000));
+        if (!active || getToken() !== token) return;
+        setUser(result.user);
+        setSettings(result.settings);
+        setBooting(false);
+        loadCatalog();
+      } catch (error) {
+        if (!active) return;
+        if ((error as ApiError).status === 401) {
+          setBooting(false);
+          loadCatalog();
+          return;
+        }
+        setReconnecting(true);
+        retry = window.setTimeout(restore, 3000);
+      }
+    };
+    void restore();
+    return () => {
+      active = false;
+      window.clearTimeout(retry);
+    };
+  }, []);
+  const clearAccount = useCallback(() => {
+    setUser(null);
+    setStatus(null);
+    setProjects([]);
+    setSettings({});
+    setSel(null);
+    setDialog(null);
+    setPanel(null);
+    setPage('home');
+    lastStopRef.current = null;
   }, []);
   useEffect(() => {
-    const out = () => { setUser(null); setStatus(null); };
-    window.addEventListener('cura:signed-out', out);
-    return () => window.removeEventListener('cura:signed-out', out);
-  }, []);
+    window.addEventListener('cura:signed-out', clearAccount);
+    return () => window.removeEventListener('cura:signed-out', clearAccount);
+  }, [clearAccount]);
 
   // Poll status every 3 s while signed in; tick the session clock every second.
   useEffect(() => {
@@ -113,15 +155,30 @@ export default function App() {
   useEffect(() => { desktop?.setOverlay(!!settings.overlay); }, [settings.overlay]);
   useEffect(() => { if (settings.boot !== undefined) desktop?.setStartWithWindows(!!settings.boot); }, [settings.boot]);
 
+  const pendingRun = useRef<{ token: string; appId: string; projectId: string | null; requestId: string }>();
+  const launching = useRef(false);
   const start = useCallback(async (appId: string, projectId: string | null) => {
+    const token = getToken();
+    if (!token || launching.current) return;
+    const previous = pendingRun.current;
+    const request = previous?.token === token && previous.appId === appId && previous.projectId === projectId
+      ? previous : { token, appId, projectId, requestId: crypto.randomUUID() };
+    pendingRun.current = request;
+    launching.current = true;
     try {
-      await api('POST', '/sessions', { appId, projectId });
+      await api('POST', '/sessions', { appId, projectId, requestId: request.requestId });
+      pendingRun.current = undefined;
+      if (getToken() !== token) return;
       toast(`${apps.find((a) => a.id === appId)?.name ?? appId}: simulated session only. No live GPU or app window was started.`);
       await refresh();
     } catch (e) {
       const err = e as ApiError;
+      if (err.status > 0 && err.status < 500) pendingRun.current = undefined;
+      if (getToken() !== token) return;
       if (err.code === 'low_credit') setDialog({ kind: 'lowCredit', appId });
       else toast(err.message, true);
+    } finally {
+      launching.current = false;
     }
   }, [apps, refresh, toast]);
 
@@ -156,17 +213,19 @@ export default function App() {
         toast(`We’ll tell you here when ${appName(appId)} is available.`);
       },
       refresh, toast, setSettings,
-      signOut: () => { api('POST', '/auth/logout').catch(() => {}); setToken(null); setUser(null); setPage('home'); setPanel(null); }
+      signOut: () => { api('POST', '/auth/logout').catch(() => {}); setToken(null); clearAccount(); }
     };
     return c;
-  }, [user, settings, status, apps, projects, page, sel, refresh, toast, start, health]);
+  }, [user, settings, status, apps, projects, page, sel, refresh, toast, start, health, clearAccount]);
 
   // Tray menu "Stop session".
   const stopRef = useRef(ctx?.stop);
   stopRef.current = ctx?.stop;
   useEffect(() => desktop?.onStopRequest(() => stopRef.current?.()), []);
 
-  if (booting) return null;
+  if (booting) return reconnecting ? (
+    <div className="body"><p role="status">Waiting for the Reanderly service to reconnect.</p></div>
+  ) : null;
   if (!user || !ctx) return <Onboarding onSignedIn={(u, st) => { setUser(u); setSettings(st); setPage('home'); }} />;
 
   const heroPage = page === 'home' || page === 'project';
