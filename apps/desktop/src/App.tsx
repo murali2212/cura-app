@@ -89,7 +89,7 @@ export default function App() {
     let retry: number | undefined;
     const restore = async () => {
       try {
-        const result = await api<{ user: User; settings: Settings }>('GET', '/me');
+        const result = await api<{ user: User; settings: Settings }>('GET', '/me', undefined, AbortSignal.timeout(10_000));
         if (!active || getToken() !== token) return;
         setUser(result.user);
         setSettings(result.settings);

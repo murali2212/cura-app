@@ -27,14 +27,14 @@ export class ApiError extends Error {
   constructor(public status: number, msg: string, public code?: string) { super(msg); }
 }
 
-export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T = unknown>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = {};
   const t = getToken();
   if (t) headers.authorization = 'Bearer ' + t;
   if (body !== undefined) headers['content-type'] = 'application/json';
   let res: Response;
   try {
-    res = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    res = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   } catch {
     throw new ApiError(0, 'Cura can’t reach its service. Is the API running? (npm run dev)');
   }
