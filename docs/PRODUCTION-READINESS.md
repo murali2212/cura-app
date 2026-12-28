@@ -1,4 +1,4 @@
-﻿# Release scope and gate evidence
+# Release scope and gate evidence
 
 The candidate is for an isolated Reanderly demo. The API binds to loopback and reports its provider modes and public launch status through `/health`.
 
@@ -10,7 +10,7 @@ The candidate is for an isolated Reanderly demo. The API binds to loopback and r
 | Catalog | Blender and Resolve are available in simulation. Hardware, rate and region shown by the mock are examples. Unreal, Maya, Houdini and Cinema 4D remain planned or unavailable. | Verified hardware, region, application versions, supported apps, entitlements and actual prices from an approved provider account. |
 | Renders | Queue rows show simulated progress and test credit usage. A completed simulation produces no output file. | Render worker integration with a supported image, authenticated input/output transfer, durable work queue and recoverable stop. |
 | Wallet | Mock transactions use test credits. Cashfree sandbox creates a durable intent before checkout and reconciles exact test amounts using provider read-back. Live sales are disabled. | Approved sandbox end-to-end evidence, then merchant approval, verified event and refund lifecycle, exact ledger reconciliation and real tax and billing rules if in scope. |
-| Privacy and support | Settings exposes draft acknowledgements, consent controls, metadata export and local account erasure. Complaint and OTP delivery currently uses a local outbox. | Reviewed business and contact details, complete data inventory, deployed notice and retention, verifiable provider and backup erasure, actual support and incident delivery. |
+| Privacy and support | Settings exposes draft acknowledgements, consent controls, metadata export and local account erasure. Deletion pauses new account operations and lets in-flight requests settle before removing files. Complaint and OTP delivery currently uses a local outbox. | Reviewed business and contact details, complete data inventory, deployed notice and retention, verifiable provider and backup erasure, actual support and incident delivery. |
 | Operations | SQLite snapshots support local migration, concurrent-write detection and metadata backup. The API and renderer compile independently and Windows CI runs an Electron smoke. | Inventory and rollback rehearsal for hosted storage, signed installer and upgrade, HTTPS staging, alerts, incident ownership, rate/load targets and real deployment recovery. |
 
 ## Release authority

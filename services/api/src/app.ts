@@ -28,9 +28,6 @@ const codeHash = (c: string) => createHash('sha256').update(c).digest('hex');
 const sessionKey = (value: string) => createHash('sha256').update(value).digest('hex');
 
 type Authed = Request & { user: User };
-const wrap = (fn: (req: Authed, res: Response) => Promise<unknown> | unknown) =>
-  (req: Request, res: Response, next: NextFunction) => Promise.resolve(fn(req as Authed, res)).catch(next);
-
 export interface AppOptions {
   store: Store;
   gpu: GpuProvider;
@@ -50,6 +47,54 @@ export function createApp(opts: AppOptions) {
   const engine = new Engine(store, gpu);
   const db = store.db;
   const app = express();
+  const requests = new Map<string, Set<Promise<void>>>();
+  const erasures = new Map<string, Promise<void>>();
+  const eraseAccount = (userId: string, reason: string) => {
+    const running = erasures.get(userId);
+    if (running) return running;
+    const user = db.users.find(u => u.id === userId);
+    if (!user) return Promise.resolve();
+    if (!user.erasureRequestedAt) {
+      user.erasureRequestedAt = now();
+      store.save();
+    }
+    const task = Promise.all(requests.get(userId) ?? []).then(() => {
+      store.assertAvailable();
+      return eraseUser(store, engine, storage, userId, reason);
+    }).finally(() => erasures.delete(userId));
+    erasures.set(userId, task);
+    return task;
+  };
+
+  const wrap = (fn: (req: Authed, res: Response) => Promise<unknown> | unknown, allowDuringErasure = false) =>
+    async (req: Request, res: Response, next: NextFunction) => {
+      const authed = req as Authed;
+      const user = authed.user;
+      let release: (() => void) | undefined;
+      try {
+        store.assertAvailable();
+        if (user && !allowDuringErasure) {
+          if (user.erasureRequestedAt || !db.users.includes(user)) {
+            return res.status(409).json({ error: 'Account deletion is pending.', code: 'erasure_pending' });
+          }
+          let active = requests.get(user.id);
+          if (!active) requests.set(user.id, active = new Set());
+          let resolveOperation!: () => void;
+          const operation = new Promise<void>(resolve => { resolveOperation = resolve; });
+          active.add(operation);
+          release = () => {
+            active.delete(operation);
+            if (!active.size) requests.delete(user.id);
+            resolveOperation();
+          };
+        }
+        await fn(authed, res);
+      } catch (error) {
+        next(error);
+      } finally {
+        release?.();
+      }
+    };
   app.use(cors({ origin: [/^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/, 'null'] }));
   app.use((_req, _res, next) => {
     store.assertAvailable();
@@ -288,9 +333,9 @@ export function createApp(opts: AppOptions) {
     if (db.tokenExpiresAt) delete db.tokenExpiresAt[key];
     store.save();
     res.json({ ok: true });
-  }));
+  }, true));
 
-  app.get('/me', wrap((req, res) => res.json({ user: req.user, balance: engine.balance(req.user.id), settings: db.settings[req.user.id] })));
+  app.get('/me', wrap((req, res) => res.json({ user: req.user, balance: engine.balance(req.user.id), settings: db.settings[req.user.id] }), true));
 
   app.patch('/me', wrap((req, res) => {
     const { name, lang } = req.body || {};
@@ -651,9 +696,9 @@ export function createApp(opts: AppOptions) {
   }));
   app.delete('/me', wrap(async (req, res) => {
     if (String(req.body?.confirm || '') !== req.user.email) return res.status(400).json({ error: 'Type your email to confirm.' });
-    await eraseUser(store, engine, storage, req.user.id, 'user request');
+    await eraseAccount(req.user.id, 'user request');
     res.json({ ok: true });
-  }));
+  }, true));
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof StoreUnavailable) return res.status(503).set('Cache-Control', 'no-store').json({ error: 'Local database is unavailable.', code: 'storage_unavailable' });
@@ -667,5 +712,5 @@ export function createApp(opts: AppOptions) {
     res.status(500).json({ error: 'Something went wrong.' });
   });
 
-  return { app, engine, payments };
+  return { app, engine, payments, eraseAccount };
 }

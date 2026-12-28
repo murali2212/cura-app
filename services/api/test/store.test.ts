@@ -16,6 +16,7 @@ test('imports legacy data once and prevents stale writers from replacing committ
   try {
     first.db.wallets.active = 200;
     first.save();
+    assert.throws(() => stale.assertAvailable(), StoreUnavailable);
     stale.db.wallets.other = 300;
     assert.throws(() => stale.save(), StoreUnavailable);
     assert.throws(() => stale.assertAvailable(), StoreUnavailable);

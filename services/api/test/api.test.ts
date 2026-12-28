@@ -96,6 +96,38 @@ describe('age and consent (DPDP)', () => {
     assert.equal(failed.headers.get('content-disposition'), null);
     assert.equal((await failed.json()).code, 'storage_unavailable');
   });
+  it('drains an upload before erasure and rejects new writes during deletion', async (test) => {
+    const t = await signup('erase-on-upload@x.in');
+    const user = store.db.users.find(entry => entry.email === 'erase-on-upload@x.in')!;
+    const put = storage.put.bind(storage);
+    let entered!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    test.mock.method(storage, 'put', async (...args: Parameters<typeof storage.put>) => {
+      entered();
+      await blocked;
+      await put(...args);
+    });
+    const upload = fetch(base + '/drive/file?path=fixture.bin', {
+      method: 'PUT', headers: { authorization: 'Bearer ' + t, 'content-type': 'application/octet-stream' }, body: 'synthetic'
+    });
+    await started;
+    const deletion = call('DELETE', '/me', { confirm: user.email }, t);
+    try {
+      for (let i = 0; i < 100 && !user.erasureRequestedAt; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(user.erasureRequestedAt);
+      const denied = await call('POST', '/drive/folder', { path: 'new-folder' }, t);
+      assert.equal(denied.status, 409);
+      assert.equal(denied.body.code, 'erasure_pending');
+    } finally {
+      resume();
+      assert.equal((await upload).status, 201);
+      assert.equal((await deletion).status, 200);
+    }
+    await assert.rejects(storage.get(user.id, 'fixture.bin'), { code: 'ENOENT' });
+    assert.equal((await call('GET', '/me', undefined, t)).status, 401);
+  });
   it('exports and then erases a user', async () => {
     const t = await signup('gone@x.in');
     await topup(t, 20000);

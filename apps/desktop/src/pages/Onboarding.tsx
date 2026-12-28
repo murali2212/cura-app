@@ -33,7 +33,7 @@ export default function Onboarding({ onSignedIn }: { onSignedIn: (u: User, s: Se
   }, []);
 
   const finish = async (token: string) => {
-    setToken(token);
+    await setToken(token);
     try {
       const me = await api<{ user: User; settings: Settings }>('GET', '/me');
       onSignedIn(me.user, me.settings);

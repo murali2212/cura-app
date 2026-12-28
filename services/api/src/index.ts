@@ -51,7 +51,7 @@ const gpu = makeGpuProvider();
 if (mode === 'demo' && gpu.simulated === false) throw new Error('IBEE preflight belongs in isolated pilot mode.');
 const email = new OutboxEmail(dataDir + 'outbox.log');
 const store = new Store(dataDir + 'db.json');
-const { app, engine } = createApp({ store, gpu, storage, email, payments, authMode, googleAuth, devCodes: mode === 'demo' && authMode === 'demo' });
+const { app, engine, eraseAccount } = createApp({ store, gpu, storage, email, payments, authMode, googleAuth, devCodes: mode === 'demo' && authMode === 'demo' });
 
 const server = app.listen(port, '127.0.0.1', () => {
   console.log(`[reanderly] API http://127.0.0.1:${port} mode=${mode} storage=${storage.name} gpu=${gpu.name} payments=${payments.name} auth=${authMode} email=outbox`);
@@ -71,7 +71,7 @@ const server = app.listen(port, '127.0.0.1', () => {
       if (ticking) return;
       try { store.assertAvailable(); }
       catch { return; }
-      void sweepInactive(store, engine, storage, email).catch(() => console.error('[reanderly] inactivity sweep failed'));
+      void sweepInactive(store, engine, storage, email, new Date(), eraseAccount).catch(() => console.error('[reanderly] inactivity sweep failed'));
     };
     sweep();
     setInterval(sweep, 6 * 3600 * 1000);

@@ -13,6 +13,7 @@ export interface User {
   createdAt: string;
   lastActiveAt: string;
   inactivityWarnedAt?: string;
+  erasureRequestedAt?: string;
   lang?: 'en' | 'hi';
   nominee?: { name: string; email: string; relation: string; at: string };
 }

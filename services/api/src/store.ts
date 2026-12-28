@@ -87,6 +87,14 @@ export class Store {
   }
 
   assertAvailable() {
+    if (!this.failed && this.connection) {
+      try {
+        const row = this.connection.prepare('SELECT revision FROM snapshot WHERE id = 1').get();
+        this.failed = row?.revision !== this.revision;
+      } catch {
+        this.failed = true;
+      }
+    }
     if (this.failed) throw new StoreUnavailable('Local database requires recovery or an API restart.');
   }
 
