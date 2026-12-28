@@ -9,7 +9,10 @@
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "breach": "tsx scripts/breach.ts",
-    "grievances": "tsx scripts/grievance-reply.ts"
+    "grievances": "tsx scripts/grievance-reply.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start:built": "node dist/index.js",
+    "backup:local": "node --import tsx scripts/backup-local.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

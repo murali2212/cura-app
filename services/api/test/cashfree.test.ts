@@ -52,9 +52,13 @@ test('sandbox reconciliation through API credits once and preserves order owners
   const dir = await mkdtemp(join(tmpdir(), 'reanderly-cashfree-'));
   const store = new Store(null);
   let linkId = '';
+  let createCalls = 0;
   const payments = new CashfreeSandboxPayments(config, async (url, opts) => {
     if (opts?.method === 'POST') {
       const body = JSON.parse(String(opts.body)); linkId = body.link_id;
+      assert.equal(store.db.orders.find(o => o.id === linkId)?.amount, 20000);
+      createCalls++;
+      if (createCalls === 1) throw new Error('Test timeout after provider accepted the request');
       return Response.json({ link_id: linkId, link_currency: 'INR', link_amount: 200, link_url: 'https://payments-test.cashfree.com/links/test' });
     }
     assert.equal(url, 'https://sandbox.cashfree.com/pg/links/' + linkId);
@@ -71,10 +75,14 @@ test('sandbox reconciliation through API credits once and preserves order owners
   try {
     const createUser = async (email:string) => (await call('POST','/auth/signup',{name:'Test',email,dob:'1999-01-01',consents:{service:true},sample:false})).body.token as string;
     const a = await createUser('one@example.invalid'), b = await createUser('two@example.invalid');
+    const uncertain = await call('POST','/payments/orders',{amount:20000,requestId},a);
+    assert.equal(uncertain.status,503);
+    const persistedId = store.db.orders[0].id;
     const order = await call('POST','/payments/orders',{amount:20000,requestId},a);
+    assert.equal(order.body.id,persistedId);
     assert.equal(order.status,201); assert(order.body.checkoutUrl); assert.equal(order.body.simulated,true);
     const duplicate = await call('POST','/payments/orders',{amount:20000,requestId},a);
-    assert.equal(duplicate.body.id,order.body.id); assert.equal(store.db.orders.length,1);
+    assert.equal(duplicate.body.id,order.body.id); assert.equal(store.db.orders.length,1); assert.equal(createCalls,2);
     assert.equal((await call('GET','/payments/orders/'+order.body.id,undefined,b)).status,404);
     assert.equal((await call('POST','/payments/orders/'+order.body.id+'/simulate',{},a)).status,404);
     const checked = await call('GET','/payments/orders/'+order.body.id,undefined,a); assert.equal(checked.body.status,'paid');

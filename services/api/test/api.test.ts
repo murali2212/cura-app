@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,8 @@ import { Store } from '../src/store.ts';
 
 const store = new Store(null);
 const gpu = new MockGpuProvider({ failEveryNthFrame: 0 });
-const storage = new LocalDiskStorage(join(mkdtempSync(join(tmpdir(), 'cura-')), 'drive'));
+const testDir = mkdtempSync(join(tmpdir(), 'cura-'));
+const storage = new LocalDiskStorage(join(testDir, 'drive'));
 const email = new OutboxEmail(null);
 const payments = new MockPayments('test-secret');
 const { app, engine } = createApp({ store, gpu, storage, email, payments, devCodes: true });
@@ -23,7 +25,10 @@ let base = '';
 let server: ReturnType<typeof app.listen>;
 
 before(() => new Promise<void>((r) => { server = app.listen(0, () => { base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; r(); }); }));
-after(() => new Promise<void>((r) => server.close(() => r())));
+after(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+  rmSync(testDir, { recursive: true, force: true });
+});
 
 async function call(method: string, path: string, body?: unknown, tok?: string) {
   const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(tok ? { authorization: 'Bearer ' + tok } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -78,6 +83,19 @@ describe('age and consent (DPDP)', () => {
     assert.equal(c2.body.current.find((x: { id: string }) => x.id === 'product_emails').granted, false);
     assert.equal(c2.body.history.length, 4);
   });
+  it('does not return a partial export if storage is unavailable', async (test) => {
+    const t = await signup('export-storage@x.in');
+    const request = () => fetch(base + '/privacy/export', { headers: { authorization: 'Bearer ' + t } });
+    const empty = await request();
+    assert.equal(empty.status, 200);
+    assert.deepEqual((await empty.json()).cloudDriveFiles, []);
+    test.mock.method(storage, 'walk', async () => { throw new Error('storage unavailable'); });
+    const failed = await request();
+    assert.equal(failed.status, 503);
+    assert.equal(failed.headers.get('cache-control'), 'no-store');
+    assert.equal(failed.headers.get('content-disposition'), null);
+    assert.equal((await failed.json()).code, 'storage_unavailable');
+  });
   it('exports and then erases a user', async () => {
     const t = await signup('gone@x.in');
     await topup(t, 20000);
@@ -124,6 +142,38 @@ describe('sessions and billing', () => {
     const st = (await call('GET', '/status', undefined, t)).body;
     assert.equal(st.lastStopped.stopReason, 'Project spending limit reached');
   });
+  it('stops before the next simulated minute would exceed the cap', async () => {
+    const t = await signup('limit-remainder@x.in');
+    await topup(t, 20000);
+    const p = (await call('POST', '/projects', { name: 'Cap', appId: 'blender' }, t)).body;
+    await call('PATCH', '/projects/' + p.id, { monthlyLimit: 150 }, t);
+    assert.equal((await call('POST', '/sessions', { appId: 'blender', projectId: p.id }, t)).status, 201);
+    await runFor(2);
+    const status = (await call('GET', '/status', undefined, t)).body;
+    assert.equal(status.lastStopped.cost, 100);
+    assert.equal(status.lastStopped.stopReason, 'Project spending limit reached');
+    assert.equal(status.balance, 19900);
+  });
+  it('replays a run by account and request ID without allocating again', async () => {
+    const first = await signup('run-replay-a@x.in');
+    const second = await signup('run-replay-b@x.in');
+    await topup(first, 20000);
+    await topup(second, 20000);
+    const request = { appId: 'blender', requestId: randomUUID() };
+    const [a, b] = await Promise.all([call('POST', '/sessions', request, first), call('POST', '/sessions', request, first)]);
+    assert.equal(a.status, 201);
+    assert.equal(b.status, 201);
+    assert.equal(a.body.id, b.body.id);
+    assert.equal((await call('POST', '/sessions', { ...request, appId: 'resolve' }, first)).body.code, 'request_conflict');
+    const separate = await call('POST', '/sessions', request, second);
+    assert.equal(separate.status, 201);
+    assert.notEqual(separate.body.id, a.body.id);
+    assert.equal((await call('POST', '/sessions/' + a.body.id + '/stop', undefined, second)).status, 404);
+    await call('POST', '/sessions/' + a.body.id + '/stop', undefined, first);
+    const replay = await call('POST', '/sessions', request, first);
+    assert.equal(replay.body.id, a.body.id);
+    assert.equal(replay.body.state, 'stopped');
+  });
   it('rejects apps that are not available', async () => {
     const t = await signup('na@x.in');
     await topup(t, 200000);
@@ -132,6 +182,21 @@ describe('sessions and billing', () => {
 });
 
 describe('renders', () => {
+  it('fails before a simulated frame would exceed the cap', async () => {
+    const t = await signup('render-cap@x.in');
+    await topup(t, 20000);
+    const p = (await call('POST', '/projects', { name: 'Frame cap', appId: 'blender' }, t)).body;
+    await call('PATCH', '/projects/' + p.id, { monthlyLimit: 100 }, t);
+    const r = (await call('POST', '/renders', { projectId: p.id, frames: 2 }, t)).body;
+    await engine.advance(1);
+    const renders = (await call('GET', '/renders', undefined, t)).body;
+    const result = renders.find((item: { id: string }) => item.id === r.id);
+    assert.equal(result.state, 'failed');
+    assert.equal(result.done, 0);
+    assert.equal(result.cost, 0);
+    assert.equal(result.error, 'Project spending limit reached');
+    assert.equal((await call('GET', '/wallet', undefined, t)).body.balance, 20000);
+  });
   it('runs queued renders on the mock GPU and bills per frame', async () => {
     const t = await signup('render@x.in');
     await topup(t, 50000);
@@ -151,6 +216,9 @@ describe('cloud drive', () => {
     const t = await signup('drive@x.in');
     const put = await fetch(base + '/drive/file?path=' + encodeURIComponent('Projects/a.txt'), { method: 'PUT', headers: { authorization: 'Bearer ' + t, 'content-type': 'application/octet-stream' }, body: 'hello' });
     assert.equal(put.status, 201);
+    assert.equal((await call('PUT', '/drive/file?path=Projects/a.txt', { wrong: 'type' }, t)).status, 415);
+    const file = await fetch(base + '/drive/file?path=Projects/a.txt', { headers: { authorization: 'Bearer ' + t } });
+    assert.equal(await file.text(), 'hello');
     const ls = await call('GET', '/drive?path=Projects', undefined, t);
     assert.equal(ls.body.entries[0].name, 'a.txt');
     assert.throws(() => cleanPath('../other-user/x'));

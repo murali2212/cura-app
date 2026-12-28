@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('cura', {
   desktop: true,
+  loadSession: () => ipcRenderer.invoke('cura:session-load'),
+  saveSession: (value) => ipcRenderer.invoke('cura:session-save', value),
   platform: process.platform,
   /** Seconds since the last mouse or keyboard input anywhere on the PC (for the 20-minute idle stop). */
   idleSeconds: () => ipcRenderer.invoke('cura:idle-seconds'),

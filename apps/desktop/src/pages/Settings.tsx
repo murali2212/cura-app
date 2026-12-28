@@ -136,7 +136,7 @@ function Account({ onSignOut, onChanged }: { onSignOut: () => void; onChanged: (
     catch (e) { toast((e as ApiError).message, true); }
   };
   const erase = async () => {
-    try { await api('DELETE', '/me', { confirm }); setToken(null); window.location.reload(); }
+    try { await api('DELETE', '/me', { confirm }); await setToken(null); window.location.reload(); }
     catch (e) { toast((e as ApiError).message, true); }
   };
   return (

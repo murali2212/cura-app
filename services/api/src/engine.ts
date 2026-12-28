@@ -51,13 +51,18 @@ export class Engine {
     return this.db.sessions.find((s) => s.userId === userId && s.state !== 'stopped');
   }
 
-  async launch(userId: string, appId: string, projectId: string | null): Promise<Session> {
+  async launch(userId: string, appId: string, projectId: string | null, requestId?: string): Promise<Session> {
     if (this.gpu.launchBlockReason) throw new LaunchError('provider_not_ready', this.gpu.launchBlockReason);
     // Customer billing/run is not connected for a non-simulated provider. Never
     // spend using placeholder catalog rates or a simulated wallet.
     if (!this.isSimulated()) throw new LaunchError('provider_not_ready', 'Real GPU billing and guest orchestration are not verified.');
     const app = APPS.find((a) => a.id === appId);
     if (!app || app.status !== 'available' || !app.ratePerHour) throw new LaunchError('not_available', `${app?.name ?? 'This app'} is not available yet.`);
+    const replay = requestId && this.db.sessions.find(s => s.userId === userId && s.requestId === requestId);
+    if (replay) {
+      if (replay.appId !== appId || replay.projectId !== projectId) throw new LaunchError('request_conflict', 'This run request already belongs to another project or application.');
+      return replay;
+    }
     const cur = this.running(userId);
     if (cur) throw new LaunchError('already_running', `${APPS.find((a) => a.id === cur.appId)?.name} is already running. Stop it first.`);
     const need = Math.ceil((app.ratePerHour * MIN_LAUNCH_MINUTES) / 60);
@@ -68,7 +73,7 @@ export class Engine {
       if (p.monthlyLimit > 0 && p.spent >= p.monthlyLimit) throw new LaunchError('limit', 'This project has reached its monthly spending limit.');
       p.openedAt = now();
     }
-    const s: Session = { id: id(), userId, appId, projectId, machineId: '', ratePerHour: app.ratePerHour, startedAt: now(), billedMinutes: 0, cost: 0, state: 'starting', idleMinutes: 0, minutesSinceHeartbeat: 0, provider: this.gpu.name, simulated: this.isSimulated() };
+    const s: Session = { id: id(), userId, appId, projectId, requestId, machineId: '', ratePerHour: app.ratePerHour, startedAt: now(), billedMinutes: 0, cost: 0, state: 'starting', idleMinutes: 0, minutesSinceHeartbeat: 0, provider: this.gpu.name, simulated: this.isSimulated() };
     this.db.sessions.unshift(s);
     this.store.save();
     this.starting.add(s.id);
@@ -176,14 +181,18 @@ export class Engine {
     if (idleOn && s.idleMinutes >= IDLE_STOP_MINUTES) { await this.stop(s, 'Idle for 20 minutes'); return; }
     const bal = this.balance(s.userId);
     if (bal < perMin) { await this.stop(s, 'Credits reached ₹0'); return; }
+    const project = this.db.projects.find((p) => p.id === s.projectId && p.userId === s.userId);
+    if (project && project.monthlyLimit > 0 && project.spent + perMin > project.monthlyLimit) {
+      await this.stop(s, 'Project spending limit reached');
+      return;
+    }
     this.db.wallets[s.userId] = bal - perMin;
     s.billedMinutes += 1;
     s.cost += perMin;
-    const p = this.db.projects.find((x) => x.id === s.projectId);
-    if (p) {
-      p.spent += perMin;
-      p.minutesUsed += 1;
-      if (p.monthlyLimit > 0 && p.spent >= p.monthlyLimit) { await this.stop(s, 'Project spending limit reached'); return; }
+    if (project) {
+      project.spent += perMin;
+      project.minutesUsed += 1;
+      if (project.monthlyLimit > 0 && project.spent >= project.monthlyLimit) { await this.stop(s, 'Project spending limit reached'); return; }
     }
     if (this.balance(s.userId) < perMin) { await this.stop(s, 'Credits reached ₹0'); return; }
     const left = Math.floor(this.balance(s.userId) / perMin);
@@ -207,13 +216,24 @@ export class Engine {
     }
     for (let f = 0; f < FRAMES_PER_MINUTE && r.done < r.frames; f++) {
       if (this.balance(userId) < RENDER_FRAME_COST) { r.state = 'failed'; r.error = 'Out of credit'; break; }
+      const project = this.db.projects.find((p) => p.id === r.projectId && p.userId === userId);
+      if (!project || (project.monthlyLimit > 0 && project.spent + RENDER_FRAME_COST > project.monthlyLimit)) {
+        r.state = 'failed';
+        r.error = project ? 'Project spending limit reached' : 'Project was deleted';
+        break;
+      }
       const res = await this.gpu.renderFrame(null, r.done + 1);
+      if (r.state !== 'rendering') break;
       if (!res.ok) { r.state = 'failed'; r.error = res.error; break; }
+      if (!this.db.projects.includes(project) || (project.monthlyLimit > 0 && project.spent + RENDER_FRAME_COST > project.monthlyLimit)) {
+        r.state = 'failed';
+        r.error = 'Project was deleted or spending limit changed';
+        break;
+      }
       r.done += 1;
       r.cost += RENDER_FRAME_COST;
       this.db.wallets[userId] = this.balance(userId) - RENDER_FRAME_COST;
-      const p = this.db.projects.find((x) => x.id === r!.projectId);
-      if (p) p.spent += RENDER_FRAME_COST;
+      project.spent += RENDER_FRAME_COST;
     }
     if (r.state === 'rendering' && r.done >= r.frames) r.state = 'done';
     if (r.state === 'done') this.notify(userId, 'render', `Render finished · ${r.name}`, `${r.frames} frames, ₹${(r.cost / 100).toFixed(2)}.`);

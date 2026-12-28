@@ -1,5 +1,6 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { dirname } from 'node:path';
 import type { App, Db } from './types.ts';
 
@@ -20,24 +21,100 @@ export function emptyDb(): Db {
   return { users: [], tokens: {}, tokenExpiresAt: {}, policyAcknowledgements: [], consents: [], wallets: {}, txns: [], projects: [], sessions: [], renders: [], grievances: [], settings: {}, erasureLog: [], notices: [], orders: [], processedPayments: [], otps: [], breaches: [] };
 }
 
-/** Single-process local demo/pilot store. Not a hosted multi-worker production database. */
+export class StoreUnavailable extends Error {}
+
+function parseDb(raw: string): Db {
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users) || !Array.isArray(parsed.sessions) || typeof parsed.tokens !== 'object' || !parsed.tokens) {
+    throw new Error('Invalid database');
+  }
+  return { ...emptyDb(), ...parsed };
+}
+
+/** Local demo and pilot state. The application state is committed as one versioned snapshot. */
 export class Store {
-  db: Db;
-  constructor(private file: string | null) {
-    this.db = emptyDb();
-    if (file && existsSync(file)) {
-      try {
-        const parsed = JSON.parse(readFileSync(file, 'utf8'));
-        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users) || !Array.isArray(parsed.sessions) || typeof parsed.tokens !== 'object' || !parsed.tokens) throw new Error('Invalid database');
-        this.db = { ...emptyDb(), ...parsed };
-      } catch { throw new Error('Local database could not be read. Recover the original file before restarting; no data was overwritten.'); }
+  readonly db: Db;
+  private connection?: DatabaseSync;
+  private revision = 0;
+  private persisted?: string;
+  private failed = false;
+
+  constructor(legacyFile: string | null) {
+    if (!legacyFile) {
+      this.db = emptyDb();
+      return;
+    }
+    mkdirSync(dirname(legacyFile), { recursive: true, mode: 0o700 });
+    const connection = new DatabaseSync(legacyFile + '.sqlite');
+    try {
+      connection.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; BEGIN IMMEDIATE');
+      const version = connection.prepare('PRAGMA user_version').get()?.user_version;
+      if (version === 0) {
+        const initial = existsSync(legacyFile) ? parseDb(readFileSync(legacyFile, 'utf8')) : emptyDb();
+        connection.exec(`
+          CREATE TABLE snapshot (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL CHECK (revision >= 0),
+            body TEXT NOT NULL CHECK (json_valid(body))
+          ) STRICT;
+          PRAGMA user_version = 1;
+        `);
+        for (const [key, userId] of Object.entries(initial.tokens)) {
+          if (!/^[a-f0-9]{48}$/.test(key)) continue;
+          const hash = createHash('sha256').update(key).digest('hex');
+          initial.tokens[hash] = userId;
+          delete initial.tokens[key];
+          if (initial.tokenExpiresAt && Object.hasOwn(initial.tokenExpiresAt, key)) {
+            initial.tokenExpiresAt[hash] = initial.tokenExpiresAt[key];
+            delete initial.tokenExpiresAt[key];
+          }
+        }
+        connection.prepare('INSERT INTO snapshot (id, revision, body) VALUES (1, 0, ?)').run(JSON.stringify(initial));
+      } else if (version !== 1) {
+        throw new Error('Unsupported local database schema');
+      }
+      const row = connection.prepare('SELECT revision, body FROM snapshot WHERE id = 1').get();
+      if (typeof row?.revision !== 'number' || typeof row.body !== 'string') throw new Error('Missing database snapshot');
+      this.revision = row.revision;
+      this.db = parseDb(row.body);
+      this.persisted = JSON.stringify(this.db);
+      connection.exec('COMMIT');
+      this.connection = connection;
+    } catch {
+      connection.close();
+      throw new StoreUnavailable('Local database could not be opened. Preserve the database and legacy JSON before recovery.');
     }
   }
+
+  assertAvailable() {
+    if (this.failed) throw new StoreUnavailable('Local database requires recovery or an API restart.');
+  }
+
   save() {
-    if (!this.file) return;
-    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    const tmp = this.file + '.tmp';
-    writeFileSync(tmp, JSON.stringify(this.db, null, 2), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    this.assertAvailable();
+    if (!this.connection) return;
+    try {
+      const body = JSON.stringify(this.db);
+      if (body === this.persisted) return;
+      const result = this.connection.prepare('UPDATE snapshot SET revision = revision + 1, body = ? WHERE id = 1 AND revision = ?')
+        .run(body, this.revision);
+      if (result.changes !== 1) throw new Error('Database changed since startup');
+      this.revision++;
+      this.persisted = body;
+    } catch {
+      this.failed = true;
+      throw new StoreUnavailable('Local database write failed. Restart or restore a verified backup.');
+    }
+  }
+
+  backup(destination: string) {
+    this.assertAvailable();
+    if (!this.connection || existsSync(destination)) throw new Error('A new backup path and an on-disk database are required.');
+    this.connection.prepare('VACUUM INTO ?').run(destination);
+  }
+
+  close() {
+    this.connection?.close();
+    this.failed = true;
   }
 }

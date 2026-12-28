@@ -5,6 +5,9 @@ import '@fontsource-variable/archivo';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import App from './App';
+import { restoreDesktopSession } from './api';
 import './styles.css';
 
-createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+void restoreDesktopSession().finally(() => {
+  createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+});

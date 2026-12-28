@@ -1,4 +1,5 @@
-import { mkdir, readdir, rm, stat, writeFile, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, rename, rm, stat, writeFile, readFile } from 'node:fs/promises';
 import { join, normalize, resolve, sep } from 'node:path';
 
 export interface DriveEntry { name: string; path: string; isFolder: boolean; size: number; modifiedAt: string }
@@ -53,7 +54,15 @@ export class LocalDiskStorage implements StorageProvider {
   async put(userId: string, p: string, data: Buffer) {
     const f = this.dir(userId, p);
     await mkdir(resolve(f, '..'), { recursive: true });
-    await writeFile(f, data);
+    const staging = resolve(this.root, '.uploads');
+    await mkdir(staging, { recursive: true, mode: 0o700 });
+    const pending = resolve(staging, randomUUID());
+    try {
+      await writeFile(pending, data, { flag: 'wx', mode: 0o600, flush: true });
+      await rename(pending, f);
+    } finally {
+      await rm(pending, { force: true });
+    }
   }
   async get(userId: string, p: string) { return readFile(this.dir(userId, p)); }
   async mkdir(userId: string, p: string) { await mkdir(this.dir(userId, p), { recursive: true }); }

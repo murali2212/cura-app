@@ -9,6 +9,7 @@ export interface PaymentEvent { orderId: string; paymentId: string; amount: numb
 export interface PaymentProvider {
   readonly name: string;
   readonly simulated: boolean;
+  orderIdForRequest?(amount: number, receipt: string, requestId: string): string;
   createOrder(amount: number, receipt: string, requestId?: string): Promise<{ providerOrderId: string; checkoutUrl?: string }>;
   reconcile?(orderId: string, amount: number): Promise<PaymentEvent | null>;
   /** Check the webhook signature over the raw body. */

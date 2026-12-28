@@ -20,7 +20,7 @@ export function RenderRow(r: Render, reload: () => void) {
       <span className="dim">{r.cost ? rupees(r.cost) : '—'}</span>,
       r.state === 'queued' || r.state === 'rendering' ? <button className="btn xs end" onClick={() => act('cancel')}>Cancel</button>
         : r.state === 'failed' || r.state === 'cancelled' ? <button className="btn xs end" onClick={() => act('rerun')}>Re-run</button>
-        : <span className="chip grey end" title="Output files go to the project's renders folder once real GPUs are connected">Saved</span>
+        : <span className="chip grey end" title="Simulated renders produce no output file">Simulated</span>
     ]
   };
 }
@@ -36,7 +36,7 @@ export default function Renders() {
   const spent = list.reduce((t, r) => t + r.cost, 0);
   return (
     <>
-      <PageHead kicker="Renders" title="Render queue" sub="Renders run on cloud GPUs, even when no app is open." actions={<button className="btn primary" onClick={() => open({ kind: 'newRender' })}>+ New render</button>} />
+      <PageHead kicker="Renders" title="Render queue" sub="Simulated Blender renders appear in this queue. Live rendering is unavailable." actions={<button className="btn primary" onClick={() => open({ kind: 'newRender' })}>+ New render</button>} />
       <div className="body">
         <Block>
           <Tiles cols={4} items={[

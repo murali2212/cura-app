@@ -9,7 +9,7 @@
     "desktop": "concurrently -k -n api,app -c red,white \"npm:dev -w services/api\" \"npm:electron -w apps/desktop\"",
     "test": "npm test -w services/api",
     "typecheck": "npm run typecheck -w services/api && npm run typecheck -w apps/desktop",
-    "build": "npm run build -w apps/desktop"
+    "build": "npm run build -w services/api && npm run build -w apps/desktop"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"

@@ -66,6 +66,7 @@ export interface Session {
   appId: string;
   projectId: string | null;
   machineId: string;
+  requestId?: string;
   ratePerHour: Paise;
   startedAt: string;
   billedMinutes: number;

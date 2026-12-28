@@ -1,9 +1,27 @@
-// Talks to the local Cura API (services/api). The token is kept in localStorage.
+// Talks to the local Reanderly API. Windows desktop sessions persist through the main process.
 export const API = (import.meta.env.VITE_API_URL as string) || 'http://127.0.0.1:8787';
 const KEY = 'cura.token';
 
-export const getToken = () => localStorage.getItem(KEY);
-export const setToken = (t: string | null) => (t ? localStorage.setItem(KEY, t) : localStorage.removeItem(KEY));
+let desktopToken: string | null = null;
+
+export const getToken = () => desktop ? desktopToken : localStorage.getItem(KEY);
+export const setToken = (value: string | null) => {
+  if (!desktop) {
+    if (value) localStorage.setItem(KEY, value);
+    else localStorage.removeItem(KEY);
+    return Promise.resolve();
+  }
+  desktopToken = value;
+  return desktop.saveSession(value).catch(() => {});
+};
+
+export async function restoreDesktopSession() {
+  if (!desktop) return;
+  const legacy = localStorage.getItem(KEY);
+  localStorage.removeItem(KEY);
+  desktopToken = await desktop.loadSession().catch(() => null);
+  if (!desktopToken && legacy) await setToken(legacy);
+}
 
 export class ApiError extends Error {
   constructor(public status: number, msg: string, public code?: string) { super(msg); }
@@ -22,7 +40,7 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && t) { setToken(null); window.dispatchEvent(new Event('cura:signed-out')); }
+    if (res.status === 401 && t && getToken() === t) { setToken(null); window.dispatchEvent(new Event('cura:signed-out')); }
     throw new ApiError(res.status, data.error || 'Something went wrong.', data.code);
   }
   return data as T;
@@ -61,6 +79,8 @@ export type Settings = Record<string, boolean | string | number>;
 export interface Desktop {
   desktop: true;
   platform: string;
+  loadSession(): Promise<string | null>;
+  saveSession(value: string | null): Promise<void>;
   idleSeconds(): Promise<number>;
   sessionUpdate(s: { app: string; project: string | null; startedAt: string; cost: number; ratePerHour: number } | null): void;
   onStopRequest(fn: () => void): () => void;

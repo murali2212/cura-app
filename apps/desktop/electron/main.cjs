@@ -1,7 +1,17 @@
 // Cura desktop shell. Opens the Control Center window and keeps Cura in the
 // system tray when the window is closed, so sessions and renders keep running.
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, powerMonitor, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, powerMonitor, safeStorage, screen } = require('electron');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { readFile, rename, rm, writeFile } = require('node:fs/promises');
+
+const rendererFile = path.join(__dirname, '..', 'dist', 'index.html');
+const rendererUrl = pathToFileURL(rendererFile).href;
+const devUrl = process.env.CURA_DEV_URL ? new URL(process.env.CURA_DEV_URL) : null;
+if (devUrl && (devUrl.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(devUrl.hostname) ||
+    devUrl.username || devUrl.password || devUrl.pathname !== '/' || devUrl.search || devUrl.hash)) {
+  throw new Error('CURA_DEV_URL must be a loopback HTTP origin.');
+}
 
 let win = null;
 let tray = null;
@@ -35,9 +45,9 @@ function createWindow() {
       backgroundThrottling: false // keep heartbeats going while in the tray
     }
   });
-  const devUrl = process.env.CURA_DEV_URL;
-  if (devUrl) win.loadURL(devUrl);
-  else win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  if (devUrl) win.loadURL(devUrl.href);
+  else win.loadFile(rendererFile);
+  win.webContents.on('will-redirect', (event) => event.preventDefault());
 
   // Links open in the normal browser, never inside Cura. Never delegate
   // arbitrary schemes (file:, shell custom handlers, etc.) to the OS.
@@ -109,20 +119,74 @@ async function openWebLink(value) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Unsupported web link');
   return shell.openExternal(url.href);
 }
-ipcMain.handle('cura:google-auth', async (_e, value) => {
+const trustedSender = (event) => {
+  const frame = event.senderFrame;
+  return win && event.sender === win.webContents && frame && frame === win.webContents.mainFrame &&
+    frame.url.split('#')[0] === (devUrl?.href || rendererUrl);
+};
+
+let sessionWrites = Promise.resolve();
+const sessionFile = () => path.join(app.getPath('userData'), devUrl ? 'session-dev.bin' : 'session.bin');
+const validToken = (value) => typeof value === 'string' && /^[a-f0-9]{48}$/.test(value);
+const canPersistSession = () => process.platform === 'win32' && safeStorage.isAsyncEncryptionAvailable();
+
+ipcMain.handle('cura:session-load', async (event) => {
+  if (!trustedSender(event)) throw new Error('Untrusted renderer');
+  await sessionWrites;
+  if (!await canPersistSession()) return null;
+  try {
+    const data = await readFile(sessionFile());
+    const { result } = await safeStorage.decryptStringAsync(data);
+    return validToken(result) ? result : null;
+  } catch { return null; }
+});
+
+ipcMain.handle('cura:session-save', (event, value) => {
+  if (!trustedSender(event) || (value !== null && !validToken(value))) throw new Error('Invalid session request');
+  const task = sessionWrites.then(async () => {
+    const file = sessionFile();
+    if (value === null) return rm(file, { force: true });
+    if (!await canPersistSession()) return;
+    const pending = file + '.tmp';
+    try {
+      await writeFile(pending, await safeStorage.encryptStringAsync(value), { mode: 0o600, flush: true });
+      await rename(pending, file);
+    } finally {
+      await rm(pending, { force: true });
+    }
+  });
+  sessionWrites = task.catch(() => {});
+  return task;
+});
+
+ipcMain.handle('cura:google-auth', async (event, value) => {
+  if (!trustedSender(event)) throw new Error('Untrusted renderer');
   const url = new URL(value);
   if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth' || url.username || url.password) throw new Error('Invalid Google sign-in link');
   return shell.openExternal(url.href);
 });
-ipcMain.handle('cura:cashfree-checkout', async (_e, value) => {
+ipcMain.handle('cura:cashfree-checkout', async (event, value) => {
+  if (!trustedSender(event)) throw new Error('Untrusted renderer');
   const url = new URL(value);
   if (url.origin !== 'https://payments-test.cashfree.com' || !url.pathname.startsWith('/links/') || url.username || url.password) throw new Error('Invalid Cashfree checkout link');
   return shell.openExternal(url.href);
 });
-ipcMain.handle('cura:idle-seconds', () => powerMonitor.getSystemIdleTime());
-ipcMain.on('cura:session', (_e, s) => { session = s; updateTray(); syncOverlay(); });
-ipcMain.on('cura:overlay', (_e, on) => { overlayOn = !!on; syncOverlay(); });
-ipcMain.on('cura:boot', (_e, on) => {
+ipcMain.handle('cura:idle-seconds', (event) => {
+  if (!trustedSender(event)) throw new Error('Untrusted renderer');
+  return powerMonitor.getSystemIdleTime();
+});
+ipcMain.on('cura:session', (event, value) => {
+  if (!trustedSender(event)) return;
+  if (value !== null && (!value || typeof value.app !== 'string' ||
+    (value.project !== null && typeof value.project !== 'string') || !Number.isFinite(Date.parse(value.startedAt)) ||
+    !Number.isSafeInteger(value.cost) || !Number.isSafeInteger(value.ratePerHour))) return;
+  session = value;
+  updateTray();
+  syncOverlay();
+});
+ipcMain.on('cura:overlay', (event, on) => { if (trustedSender(event)) { overlayOn = on === true; syncOverlay(); } });
+ipcMain.on('cura:boot', (event, on) => {
+  if (!trustedSender(event)) return;
   // Start with Windows, quietly in the tray.
   if (process.platform === 'win32' || process.platform === 'darwin') app.setLoginItemSettings({ openAtLogin: !!on, args: ['--hidden'] });
 });
